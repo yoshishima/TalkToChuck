@@ -99,15 +99,17 @@ class _BaseFieldEnum(Enum):
                 new_msg[new_key] = new_msg.pop(old_key)
 
     @classmethod
-    def relabeled_copy(cls, entry, copy_nested=None):
+    def relabeled_copy(cls, entry, copy_nested=None, *, key_mapping=None):
         '''Deep copy of a plain ``dict`` entry with numeric keys renamed.
 
         Produces the same keys, values and key order as deep-copying and then
         calling :meth:`relabel_message`: unmapped keys keep their order and are
         followed by renamed keys in their original order.
         '''
-        key_mapping = cls.key_mapping()
-        unmapped = {}
+        if key_mapping is None:
+            key_mapping = cls.key_mapping()
+        # Most book levels and exchange quotes contain only numeric fields.
+        unmapped = None
         mapped = {}
         for key, value in entry.items():
             new_key = key_mapping.get(key)
@@ -115,9 +117,13 @@ class _BaseFieldEnum(Enum):
                 value = (copy_nested(new_key or key, value) if copy_nested
                          else _json_clone(value))
             if new_key is None:
+                if unmapped is None:
+                    unmapped = {}
                 unmapped[key] = value
             else:
                 mapped[new_key] = value
+        if unmapped is None:
+            return mapped
         unmapped.update(mapped)
         return unmapped
 
@@ -2507,10 +2513,12 @@ class StreamClient(EnumEnforcer):
                     if type(entries) is not list:
                         return self.label_message(msg)
                     children = child_fields.get(fields)
+                    copy_entry = fields.relabeled_copy
+                    mapping = fields.key_mapping()
                     for entry in entries:
                         if type(entry) is dict:
-                            output.append(fields.relabeled_copy(
-                                entry, copy_nested if children else None))
+                            output.append(copy_entry(entry, copy_nested if children else None,
+                                                     key_mapping=mapping))
                         elif isinstance(entry, dict):
                             return self.label_message(msg)
                         else:
