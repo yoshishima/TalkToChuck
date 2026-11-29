@@ -248,7 +248,9 @@ applications. When using an existing synchronous client, its
 methods run the corresponding operation in a worker thread; other calls can use
 ``asyncio.to_thread``. The session and custom token callbacks must be safe to
 use from that thread. When order pacing is enabled, these wrappers use a
-client-owned thread pool. Closing the synchronous client waits for its submitted
+client-owned worker to admit submissions in FIFO order. HTTP calls can overlap
+once their pacing interval has elapsed, so responses may complete out of order.
+Closing the synchronous client waits for its submitted
 pool work to finish before closing the HTTP session. In an async application,
 use ``await asyncio.to_thread(client.close_session)`` to keep the loop responsive.
 Once the worker has started, it can send an order even

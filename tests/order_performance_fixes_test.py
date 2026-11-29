@@ -210,6 +210,47 @@ class EventLoopOrderTests(unittest.IsolatedAsyncioTestCase):
         session.post.assert_called_once()
         session.close.assert_called_once()
 
+    async def test_paced_burst_waits_in_queue_and_overlaps_http(self):
+        import asyncio
+        import threading
+        import httpx2
+        from schwab.client import Client
+
+        session = Mock()
+        client = Client('key', session)
+        client.configure_order_requests(min_interval=.005)
+        entered = threading.Event()
+        release_first = threading.Event()
+        sent = []
+        def post(url, json):
+            sent.append(json['seq'])
+            if json['seq'] == 0:
+                self.assertTrue(release_first.wait(3))
+            return httpx2.Response(201)
+        session.post.side_effect = post
+        throttle = client._throttle_order
+        def mark_waiter(path):
+            entered.set()
+            throttle(path)
+
+        try:
+            with patch.object(client, '_throttle_order', side_effect=mark_waiter), \
+                    patch.object(client._paced_order_workers, 'submit',
+                                 wraps=client._paced_order_workers.submit) as submit:
+                with client._order_throttle_lock:
+                    tasks = [asyncio.create_task(client.async_place_order('a', {'seq': i}))
+                             for i in range(12)]
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                    self.assertEqual(submit.call_count, 1)
+                await asyncio.wait_for(asyncio.gather(*tasks[1:]), 2)
+                self.assertFalse(tasks[0].done())
+                release_first.set()
+                await tasks[0]
+                self.assertEqual(sent, list(range(12)))
+        finally:
+            release_first.set()
+            await asyncio.to_thread(client.close_session)
+
     async def test_sync_client_warns_when_called_on_event_loop(self):
         import httpx2
         from schwab.client import Client

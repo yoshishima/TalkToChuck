@@ -17,6 +17,8 @@ class Client(BaseClient):
         self._refresh_thread = None
         self._order_throttle_lock = threading.Lock()
         # Threads are started on demand, only for paced async order wrappers.
+        self._order_admissions = ThreadPoolExecutor(max_workers=1, thread_name_prefix='schwab-order-admission')
+        self._order_worker_state = threading.local()
         self._paced_order_workers = ThreadPoolExecutor(thread_name_prefix='schwab-paced-order')
 
     def start_token_refresh(self):
@@ -54,6 +56,7 @@ class Client(BaseClient):
         '''Close the underlying HTTP session and its connection pool. The
         synchronous counterpart of :meth:`AsyncClient.close_async_session`.'''
         self.stop_token_refresh()
+        self._order_admissions.shutdown(wait=True)
         self._paced_order_workers.shutdown(wait=True)
         self.session.close()
 
@@ -71,8 +74,32 @@ class Client(BaseClient):
         if not self._order_min_interval:
             return await asyncio.to_thread(operation, *args)
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            self._paced_order_workers, contextvars.copy_context().run, operation, *args)
+        worker = await loop.run_in_executor(
+            self._order_admissions, self._admit_order, contextvars.copy_context(),
+            operation, args)
+        return await asyncio.wrap_future(worker)
+
+    def _admit_order(self, context, operation, args):
+        # Feed workers in submission order. Start another only when its
+        # predecessor can send, even if the previous HTTP response is slow.
+        admitted = threading.Event()
+
+        def run():
+            self._order_worker_state.admitted = admitted
+            try:
+                return context.run(operation, *args)
+            finally:
+                del self._order_worker_state.admitted
+                admitted.set()  # Validation or logging can fail before sending.
+
+        worker = self._paced_order_workers.submit(run)
+        admitted.wait()
+        return worker
+
+    def _order_ready_to_send(self):
+        admitted = getattr(self._order_worker_state, 'admitted', None)
+        if admitted is not None:
+            admitted.set()
 
     async def async_place_order(self, account_hash, order_spec):
         '''Run place_order in a worker thread without blocking the event loop.'''
@@ -132,6 +159,7 @@ class Client(BaseClient):
 
         req_num = self._log_request('POST', dest, data)
 
+        self._order_ready_to_send()
         resp = self.session.post(dest, json=data)
         self._log_response(resp, req_num)
         self._check_order_response(path, resp)
@@ -144,6 +172,7 @@ class Client(BaseClient):
 
         req_num = self._log_request('PUT', dest, data)
 
+        self._order_ready_to_send()
         resp = self.session.put(dest, json=data)
         self._log_response(resp, req_num)
         self._check_order_response(path, resp)
@@ -156,6 +185,7 @@ class Client(BaseClient):
 
         req_num = self._log_request('DELETE', dest)
 
+        self._order_ready_to_send()
         resp = self.session.delete(dest)
         self._log_response(resp, req_num)
         self._check_order_response(path, resp)
