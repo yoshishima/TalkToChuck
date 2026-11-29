@@ -323,7 +323,8 @@ class TokenPathPreflightTest(unittest.TestCase):
     def test_login_flow_checks_token_path_before_starting(self):
         with tempfile.TemporaryDirectory() as directory:
             token_path = os.path.join(directory, 'missing', 'token.json')
-            with patch('schwab.auth.multiprocess') as multiprocess, \
+            multiprocess = Mock()
+            with patch.dict('sys.modules', multiprocess=multiprocess), \
                     patch('schwab.auth.OAuth2Client') as oauth:
                 with self.assertRaises(FileNotFoundError):
                     auth.client_from_login_flow(

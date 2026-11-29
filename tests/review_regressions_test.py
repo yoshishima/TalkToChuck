@@ -516,10 +516,11 @@ class CallbackRoutingTest(unittest.TestCase):
     def test_encoded_callback_preserves_original_oauth_redirect(self):
         callback = 'https://127.0.0.1:8182/oauth%20callback;v1'
         received = callback + '?code=test&state=test-state'
-        with patch('schwab.auth.multiprocess') as multiprocess, \
-                patch('schwab.auth.psutil.Process'), \
+        multiprocess = Mock()
+        with patch.dict('sys.modules', multiprocess=multiprocess), \
+                patch('psutil.Process'), \
                 patch('schwab.auth._wait_for_callback_server'), \
-                patch('schwab.auth.webbrowser.get'), \
+                patch('webbrowser.get'), \
                 patch('schwab.auth.get_auth_context') as context, \
                 patch('schwab.auth.client_from_received_url') as finish, \
                 patch('builtins.print'):
@@ -537,8 +538,9 @@ class CallbackRoutingTest(unittest.TestCase):
         for callback in ('http://127.0.0.1:8182',
                          'https://user@127.0.0.1:8182',
                          'https://127.0.0.1:8182/#fragment'):
+            multiprocess = Mock()
             with self.subTest(callback=callback), \
-                    patch('schwab.auth.multiprocess') as multiprocess:
+                    patch.dict('sys.modules', multiprocess=multiprocess):
                 with self.assertRaisesRegex(ValueError, 'HTTPS'):
                     auth.client_from_login_flow('key', 'secret', callback, 'unused')
                 multiprocess.Process.assert_not_called()

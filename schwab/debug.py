@@ -11,7 +11,6 @@ import re
 import sys
 import threading
 from urllib.parse import urlsplit
-from httpx2 import ResponseNotRead
 import schwab
 
 
@@ -393,6 +392,8 @@ def register_redactions_from_response(resp, *, return_sanitized=False):
         byte_limit = min(_CAPTURE_RESPONSE_LIMITS.values(), default=None)
     if byte_limit is None:
         return None
+    from httpx2 import ResponseNotRead
+
     if schwab.LOG_REDACTOR.transient_limit_reached:
         return False
 

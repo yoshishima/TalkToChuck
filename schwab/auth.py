@@ -8,9 +8,7 @@ import httpx2 as httpx
 import inspect
 import json
 import math
-import multiprocess
 import os
-import psutil
 import queue
 import secrets
 import stat
@@ -19,7 +17,6 @@ import tempfile
 import threading
 import time
 import urllib.parse
-import webbrowser
 from typing import Any, Callable
 
 from schwab.client import AsyncClient, Client
@@ -630,6 +627,10 @@ def client_from_login_flow(api_key, app_secret, callback_url, token_path,
 
     # Forking a multithreaded process is unsafe on macOS. Use a local
     # spawn context without changing the application's global start method.
+    import multiprocess
+    import psutil
+    import webbrowser
+
     process_context = (multiprocess.get_context('spawn')
                        if sys.platform == 'darwin' else multiprocess)
     output_queue = process_context.Queue()

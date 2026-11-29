@@ -5,7 +5,7 @@ from .utils import (
         MockOAuthClient,
         no_duplicates
 )
-from unittest.mock import patch, ANY, MagicMock
+from unittest.mock import patch, ANY, MagicMock, Mock
 from unittest.mock import ANY as _
 
 import json
@@ -13,6 +13,7 @@ import os
 import requests
 import tempfile
 import unittest
+import webbrowser
 
 
 API_KEY = 'APIKEY'
@@ -20,6 +21,21 @@ APP_SECRET = '0x5EC07'
 TOKEN_CREATION_TIMESTAMP = 1613745000
 MOCK_NOW = 1613745082
 CALLBACK_URL = 'https://redirect.url.com'
+
+
+class ImportTests(unittest.TestCase):
+    def test_stream_and_token_clients_defer_unused_dependencies(self):
+        import subprocess
+        import sys
+        subprocess.run([sys.executable, '-c', """
+import sys
+import schwab
+assert 'httpx2' not in sys.modules
+import schwab.streaming
+assert 'authlib.integrations.httpx_client' not in sys.modules
+assert schwab.auth.client_from_token_file
+assert not {'multiprocess', 'dill', 'psutil', 'webbrowser'}.intersection(sys.modules)
+"""], check=True)
 
 
 class ClientFromLoginFlowTest(unittest.TestCase):
@@ -45,10 +61,11 @@ class ClientFromLoginFlowTest(unittest.TestCase):
         def oauth(*args, **kwargs):
             return oauth_class(*args, **kwargs, trust_env=False, transport=auth.httpx.MockTransport(exchange))
 
-        with patch('schwab.auth.multiprocess') as processes, patch('schwab.auth.psutil.Process'), \
+        processes = Mock()
+        with patch.dict('sys.modules', multiprocess=processes), patch('psutil.Process'), \
                 patch('schwab.auth._wait_for_callback_server'), patch('builtins.print'), \
                 patch('schwab.auth.get_auth_context', return_value=context), \
-                patch('schwab.auth.webbrowser.get') as browser, patch('schwab.auth.OAuth2Client', oauth), \
+                patch('webbrowser.get') as browser, patch('schwab.auth.OAuth2Client', oauth), \
                 patch('schwab.auth._run_callback_server', side_effect=lambda app, port: apps.append(app)):
             processes.get_context.return_value = processes
             mailbox = processes.Queue.return_value
@@ -93,18 +110,19 @@ class ClientFromLoginFlowTest(unittest.TestCase):
             'expected-state')
 
         for failure in ('lookup', 'open', 'false'):
+            processes = Mock()
             with self.subTest(failure=failure), \
-                    patch('schwab.auth.multiprocess') as processes, \
-                    patch('schwab.auth.psutil.Process'), \
+                    patch.dict('sys.modules', multiprocess=processes), \
+                    patch('psutil.Process'), \
                     patch('schwab.auth._wait_for_callback_server'), \
                     patch('schwab.auth.get_auth_context', return_value=context), \
-                    patch('schwab.auth.webbrowser.get') as browser, \
+                    patch('webbrowser.get') as browser, \
                     patch('schwab.auth.client_from_received_url') as finish, \
                     patch('builtins.print') as output:
                 processes.get_context.return_value = processes
                 processes.Queue.return_value.get.return_value = received
                 if failure == 'lookup':
-                    browser.side_effect = auth.webbrowser.Error('unavailable')
+                    browser.side_effect = webbrowser.Error('unavailable')
                 elif failure == 'open':
                     browser.return_value.open.side_effect = OSError('failed')
                 else:
@@ -129,7 +147,7 @@ class ClientFromLoginFlowTest(unittest.TestCase):
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
     @patch('schwab.auth.AsyncOAuth2Client', new_callable=MockAsyncOAuthClient)
-    @patch('schwab.auth.webbrowser.get', new_callable=MagicMock)
+    @patch('webbrowser.get', new_callable=MagicMock)
     @patch('schwab.auth.input', MagicMock(return_value=''))
     @patch('time.time', MagicMock(return_value=MOCK_NOW))
     def test_create_token_file(
@@ -163,7 +181,7 @@ class ClientFromLoginFlowTest(unittest.TestCase):
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
     @patch('schwab.auth.AsyncOAuth2Client', new_callable=MockAsyncOAuthClient)
-    @patch('schwab.auth.webbrowser.get', new_callable=MagicMock)
+    @patch('webbrowser.get', new_callable=MagicMock)
     @patch('schwab.auth.input', MagicMock(return_value=''))
     @patch('time.time', MagicMock(return_value=MOCK_NOW))
     def test_specify_web_browser(
@@ -192,7 +210,7 @@ class ClientFromLoginFlowTest(unittest.TestCase):
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
     @patch('schwab.auth.AsyncOAuth2Client', new_callable=MockAsyncOAuthClient)
-    @patch('schwab.auth.webbrowser.get', new_callable=MagicMock)
+    @patch('webbrowser.get', new_callable=MagicMock)
     @patch('schwab.auth.input')
     @patch('time.time', MagicMock(return_value=MOCK_NOW))
     def test_create_token_file_not_interactive(
@@ -230,7 +248,7 @@ class ClientFromLoginFlowTest(unittest.TestCase):
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
     @patch('schwab.auth.AsyncOAuth2Client', new_callable=MockAsyncOAuthClient)
-    @patch('schwab.auth.webbrowser.get', new_callable=MagicMock)
+    @patch('webbrowser.get', new_callable=MagicMock)
     @patch('schwab.auth.input', MagicMock(return_value=''))
     @patch('time.time', MagicMock(return_value=MOCK_NOW))
     def test_create_token_file_root_callback_url(
@@ -264,7 +282,7 @@ class ClientFromLoginFlowTest(unittest.TestCase):
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
     @patch('schwab.auth.AsyncOAuth2Client', new_callable=MockAsyncOAuthClient)
-    @patch('schwab.auth.webbrowser.get', new_callable=MagicMock)
+    @patch('webbrowser.get', new_callable=MagicMock)
     @patch('time.time', MagicMock(return_value=MOCK_NOW))
     def test_disallowed_hostname(
             self, mock_webbrowser_get, async_session, sync_session, client):
@@ -279,7 +297,7 @@ class ClientFromLoginFlowTest(unittest.TestCase):
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
     @patch('schwab.auth.AsyncOAuth2Client', new_callable=MockAsyncOAuthClient)
-    @patch('schwab.auth.webbrowser.get', new_callable=MagicMock)
+    @patch('webbrowser.get', new_callable=MagicMock)
     @patch('time.time', MagicMock(return_value=MOCK_NOW))
     def test_negative_timeout(
             self, mock_webbrowser_get, async_session, sync_session, client):
@@ -295,7 +313,7 @@ class ClientFromLoginFlowTest(unittest.TestCase):
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
     @patch('schwab.auth.AsyncOAuth2Client', new_callable=MockAsyncOAuthClient)
-    @patch('schwab.auth.webbrowser.get', new_callable=MagicMock)
+    @patch('webbrowser.get', new_callable=MagicMock)
     @patch('time.time', MagicMock(return_value=MOCK_NOW))
     def test_disallowed_hostname_with_port(
             self, mock_webbrowser_get, async_session, sync_session, client):
@@ -310,7 +328,7 @@ class ClientFromLoginFlowTest(unittest.TestCase):
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
     @patch('schwab.auth.AsyncOAuth2Client', new_callable=MockAsyncOAuthClient)
-    @patch('schwab.auth.webbrowser.get', new_callable=MagicMock)
+    @patch('webbrowser.get', new_callable=MagicMock)
     @patch('time.time', MagicMock(return_value=MOCK_NOW))
     def test_start_on_port_443(
             self, mock_webbrowser_get, async_session, sync_session, client):
@@ -329,7 +347,7 @@ class ClientFromLoginFlowTest(unittest.TestCase):
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
     @patch('schwab.auth.AsyncOAuth2Client', new_callable=MockAsyncOAuthClient)
-    @patch('schwab.auth.webbrowser.get', new_callable=MagicMock)
+    @patch('webbrowser.get', new_callable=MagicMock)
     @patch('schwab.auth.input', MagicMock(return_value=''))
     @patch('time.time', MagicMock(return_value=MOCK_NOW))
     def test_time_out_waiting_for_request(
@@ -352,7 +370,7 @@ class ClientFromLoginFlowTest(unittest.TestCase):
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
     @patch('schwab.auth.AsyncOAuth2Client', new_callable=MockAsyncOAuthClient)
-    @patch('schwab.auth.webbrowser.get', new_callable=MagicMock)
+    @patch('webbrowser.get', new_callable=MagicMock)
     @patch('schwab.auth.input', MagicMock(return_value=''))
     @patch('time.time', MagicMock(return_value=MOCK_NOW))
     def test_wait_forever_callback_timeout_equals_none(
@@ -374,7 +392,7 @@ class ClientFromLoginFlowTest(unittest.TestCase):
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
     @patch('schwab.auth.AsyncOAuth2Client', new_callable=MockAsyncOAuthClient)
-    @patch('schwab.auth.webbrowser.get', new_callable=MagicMock)
+    @patch('webbrowser.get', new_callable=MagicMock)
     @patch('schwab.auth.input', MagicMock(return_value=''))
     @patch('time.time', MagicMock(return_value=MOCK_NOW))
     def test_wait_forever_callback_timeout_equals_zero(
@@ -434,11 +452,12 @@ class CallbackServerBindingTest(unittest.TestCase):
 class CallbackProcessContextTest(unittest.TestCase):
 
     def assert_callback_context(self, platform, use_spawn):
+        multiprocess = Mock()
         with patch('schwab.auth.sys', MagicMock(platform=platform)), \
-                patch('schwab.auth.multiprocess') as multiprocess, \
+                patch.dict('sys.modules', multiprocess=multiprocess), \
                 patch('schwab.auth.secrets.token_urlsafe',
                       return_value='synthetic-readiness'), \
-                patch('schwab.auth.psutil.Process') as cleanup, \
+                patch('psutil.Process') as cleanup, \
                 patch('schwab.auth.get_auth_context',
                       return_value=auth.AuthContext(
                           'https://127.0.0.1:8182/oauth%20callback;v1',
@@ -570,13 +589,14 @@ class CallbackServerReadinessTest(unittest.TestCase):
 
     def test_exit_after_startup_interrupts_callback_wait(self):
         import queue
-        with patch('schwab.auth.multiprocess') as process, \
+        process = Mock()
+        with patch.dict('sys.modules', multiprocess=process), \
                 patch('schwab.auth.sys.platform', 'win32'), \
                 patch('schwab.auth._check_token_path_writable'), \
                 patch('schwab.auth._wait_for_callback_server'), \
                 patch('schwab.auth.get_auth_context') as context, \
-                patch('schwab.auth.webbrowser.get'), \
-                patch('schwab.auth.psutil.Process'):
+                patch('webbrowser.get'), \
+                patch('psutil.Process'):
             context.return_value.authorization_url = 'https://example.invalid'
             process.Process.return_value.exitcode = 7
             process.Queue.return_value.get.side_effect = queue.Empty
