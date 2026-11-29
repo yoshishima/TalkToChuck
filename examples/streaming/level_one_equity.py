@@ -36,16 +36,11 @@ class MyStreamConsumer:
         # Create a queue so we can queue up work gathered from the client
         self.queue = asyncio.Queue(queue_size)
 
-    def initialize(self):
-        """
-        Create the clients and log in. Token should be previously generated using client_from_manual_flow()
-
-        TODO: update to easy_client() when client_from_login_flow() works, 
-        or when easy_client() can redirect to client_from_manual_flow()
-        """
-        self.schwab_client = schwab.auth.client_from_token_file(self.token_path, 
-            api_key=self.api_key,
-            app_secret=self.client_secret)
+    async def initialize(self):
+        """Load an existing token file and create the asynchronous clients."""
+        self.schwab_client = await asyncio.to_thread(
+            schwab.auth.client_from_token_file, self.token_path,
+            api_key=self.api_key, app_secret=self.client_secret, asyncio=True)
 
         self.stream_client = StreamClient(self.schwab_client)
 
@@ -86,8 +81,11 @@ async def main():
     """
     consumer = MyStreamConsumer(api_key=API_KEY, client_secret=CLIENT_SECRET, callback_url=CALLBACK_URL)
 
-    consumer.initialize()
-    await consumer.stream()
+    await consumer.initialize()
+    try:
+        await consumer.stream()
+    finally:
+        await consumer.schwab_client.close_async_session()
 
 if __name__ == '__main__':
     asyncio.run(main())

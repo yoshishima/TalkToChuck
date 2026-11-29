@@ -7,6 +7,17 @@ from schwab.streaming import StreamClient
 
 
 class StreamOrderingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_example_loads_token_off_loop_and_uses_async_client(self):
+        from examples.streaming.level_one_equity import MyStreamConsumer
+        consumer = MyStreamConsumer('key', 'secret', 'unused')
+        def load(token_path, **options):
+            self.assertIsNot(threading.current_thread(), threading.main_thread())
+            self.assertIs(options['asyncio'], True)
+            return Mock()
+        with patch('schwab.auth.client_from_token_file', side_effect=load):
+            await consumer.initialize()
+        self.assertIs(consumer.stream_client._client, consumer.schwab_client)
+
     async def test_example_output_applies_backpressure_and_keeps_loop_responsive(self):
         from examples.streaming.level_one_equity import MyStreamConsumer
         consumer = MyStreamConsumer('synthetic', 'synthetic', 'unused', queue_size=1)
