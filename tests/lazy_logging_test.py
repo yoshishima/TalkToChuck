@@ -33,6 +33,35 @@ class LazyLoggingTest(unittest.TestCase):
         finally:
             logger.removeHandler(handler)
 
+    def test_exception_text_is_only_formatted_for_output(self):
+        from unittest.mock import patch
+        import io
+        logger = get_redacted_logger('schwab.test.lazy_exception')
+        logger.setLevel(logging.DEBUG)
+        logger.propagate = False
+        streams = [io.StringIO(), io.StringIO()]
+        handlers = [logging.StreamHandler(stream) for stream in streams]
+        handlers[1].setFormatter(logging.Formatter('%(message)s %(exc_text)s'))
+        redactor = LogRedactor()
+        redactor.register('test-credential', 'TOKEN')
+        for handler in handlers:
+            logger.addHandler(handler)
+            handler.setLevel(logging.ERROR)
+            self.addCleanup(logger.removeHandler, handler)
+        with patch.object(schwab, 'LOG_REDACTOR', redactor), patch.object(
+                logging.Formatter, 'formatException', autospec=True,
+                side_effect=logging.Formatter.formatException) as render:
+            try:
+                raise ValueError('test-credential')
+            except ValueError:
+                logger.debug('discarded', exc_info=True)
+                render.assert_not_called()
+                logger.exception('reported')
+            render.assert_called_once()
+        for stream in streams:
+            self.assertIn('ValueError: <REDACTED TOKEN>', stream.getvalue())
+            self.assertNotIn('test-credential', stream.getvalue())
+
     def test_emitted_lazy_message_is_redacted(self):
         logger = get_redacted_logger('schwab.test.lazy_secret')
         secret = 'secret-for-lazy-logging-test'

@@ -66,18 +66,43 @@ class _LazyRedactedMessage:
         return self.rendered
 
 
+class _LazyExceptionRecord(logging.LogRecord):
+    """Render and cache sanitized exception text on the first formatter access."""
+
+    def __getattr__(self, name):
+        if name != 'exc_text':
+            raise AttributeError(name)
+        self.exc_text = None
+        if self.exc_info:
+            text = logging.Formatter().formatException(self.exc_info)
+            self.exc_text = schwab.LOG_REDACTOR.redact(text)
+        return self.exc_text
+
+    def getMessage(self):
+        # Format strings can also reference %(exc_text)s through vars(record).
+        self.exc_text
+        return super().getMessage()
+
+
 class _RedactingFilter(logging.Filter):
     def filter(self, record):
         record.msg = _LazyRedactedMessage(record.msg, record.args)
         record.args = ()
-        if record.exc_info and not record.exc_text:
-            record.exc_text = logging.Formatter().formatException(
-                record.exc_info)
-        if record.exc_text:
-            record.exc_text = schwab.LOG_REDACTOR.redact(record.exc_text)
+        if type(record) is logging.LogRecord and record.exc_info and not record.exc_text:
+            # Python 3.12 logger filters can pass a replacement to all handlers.
+            lazy = _LazyExceptionRecord.__new__(_LazyExceptionRecord)
+            lazy.__dict__ = vars(record).copy()
+            del lazy.exc_text
+            record = lazy
+        elif not isinstance(record, _LazyExceptionRecord):
+            # Preserve the behavior of application-defined LogRecord subclasses.
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            if record.exc_text:
+                record.exc_text = schwab.LOG_REDACTOR.redact(record.exc_text)
         if record.stack_info:
             record.stack_info = schwab.LOG_REDACTOR.redact(record.stack_info)
-        return True
+        return record
 
 
 _REDACTING_FILTER = _RedactingFilter()
