@@ -5865,7 +5865,7 @@ class StreamClientTest(IsolatedAsyncioTestCase):
 
     @no_duplicates
     @patch('schwab.streaming.ws_client.connect', new_callable=AsyncMock)
-    async def test_handle_message_reuses_reader_task(self, ws_connect):
+    async def test_ready_frames_dispatch_in_the_callers_turn(self, ws_connect):
         socket = await self.login_and_get_socket(ws_connect)
 
         stream_item_1 = self.streaming_entry('CHART_EQUITY', 'SUBS')
@@ -5877,16 +5877,18 @@ class StreamClientTest(IsolatedAsyncioTestCase):
             json.dumps(stream_item_2)]
 
         await self.client.chart_equity_subs(['GOOG'])
-        reader_task = self.client._reader_task
-
+        turns = []
+        asyncio.get_running_loop().call_soon(turns.append, True)
         await self.client.handle_message()
-        self.assertIs(self.client._reader_task, reader_task)
-        self.assertFalse(reader_task.done())
-
         await self.client.handle_message()
-        self.assertIs(self.client._reader_task, reader_task)
-        self.assertFalse(reader_task.done())
+        self.assertEqual(turns, [])
+        self.assertIsNone(self.client._reader_task)
 
+        socket.recv.side_effect = None
+        socket.recv.return_value = json.dumps(stream_item_1)
+        for _ in range(20):
+            await self.client.handle_message()
+        self.assertEqual(turns, [True])
         await self.client._stop_reader()
 
     @no_duplicates

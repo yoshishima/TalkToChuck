@@ -375,7 +375,7 @@ class StreamClient(EnumEnforcer):
         self._message_waiters = deque()
         self._response_waiters = {}
         self._reader_task = None
-        self._reader_wakeup = asyncio.Event()
+        self._inline_reads = 0
 
     def set_json_decoder(self, json_decoder):
         '''
@@ -544,10 +544,20 @@ class StreamClient(EnumEnforcer):
                 'unexpected response code: {}, msg is \'{}\''.format(
                     resp_code, response['content']['msg']))
 
-    def _ensure_reader(self):
-        if self._reader_task is None or self._reader_task.done():
-            self._reader_task = asyncio.create_task(self._reader_loop())
-        self._reader_wakeup.set()
+    def _ensure_reader(self, *, eager=False):
+        if self._reader_task is not None and not self._reader_task.done():
+            return
+        loop = asyncio.get_running_loop()
+        # A ready websocket frame can satisfy the consumer in this turn.
+        # Schedule normally after a burst so other loop tasks get a turn.
+        if eager and self._inline_reads < 16 and loop.get_task_factory() is None:
+            task = asyncio.eager_task_factory(loop, self._reader_loop())
+            self._inline_reads = self._inline_reads + 1 if task.done() else 0
+        else:
+            task = loop.create_task(self._reader_loop())
+            self._inline_reads = 0
+        if not task.done():
+            self._reader_task = task
 
     def _next_message_waiter(self):
         while self._message_waiters:
@@ -578,8 +588,6 @@ class StreamClient(EnumEnforcer):
                 await task
             except asyncio.CancelledError:
                 pass
-
-        self._reader_wakeup.clear()
 
         for waiter in self._response_waiters.values():
             if not waiter.done():
@@ -616,6 +624,9 @@ class StreamClient(EnumEnforcer):
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+            if tasks & self._handler_tasks:
+                # Already-finished tasks may still have queued slot-release callbacks.
+                await asyncio.sleep(0)
 
     async def _close_connection(self):
         self._connection_generation += 1
@@ -652,78 +663,75 @@ class StreamClient(EnumEnforcer):
         return message
 
     async def _reader_loop(self):
+        self._reader_task = asyncio.current_task()
         try:
             while True:
-                await self._reader_wakeup.wait()
-
-                while True:
-                    delivered = False
-                    while self._overflow_items:
-                        if not self._has_message_waiters():
-                            break
-                        self._deliver_message(self._pop_buffered_message())
-                        delivered = True
-
-                    if (self._response_waiters and self._dispatch_lock.locked()
-                            and (delivered or self._overflow_items)):
-                        # A handler may need several turns to relabel a deep book.
-                        # Share the loop while there is a dispatch in progress,
-                        # including when recv() keeps returning immediately.
-                        await asyncio.sleep(0)
-
-                    if (not self._response_waiters
-                            and not self._has_message_waiters()):
-                        self._reader_wakeup.clear()
+                delivered = False
+                while self._overflow_items:
+                    if not self._has_message_waiters():
                         break
+                    self._deliver_message(self._pop_buffered_message())
+                    delivered = True
 
-                    # Read acknowledgements even when data is queued. A
-                    # cancelled consumer may restore older data during recv.
-                    try:
-                        msg = await self._receive()
-                    except UnparsableMessage as exc:
-                        # Preserve FIFO delivery without failing acknowledgement
-                        # waiters. The next message consumer raises this marker.
-                        # Do not share this suspended reader frame with the
-                        # consumer via the exception traceback: code that clears
-                        # traceback frames can otherwise close the live reader.
-                        exc.__traceback__ = None
-                        self._buffer_message(exc)
-                        continue
+                if (self._response_waiters and self._dispatch_lock.locked()
+                        and (delivered or self._overflow_items)):
+                    # A handler may need several turns to relabel a deep book.
+                    # Share the loop while there is a dispatch in progress,
+                    # including when recv() keeps returning immediately.
+                    await asyncio.sleep(0)
 
-                    if 'response' in msg:
-                        for response in msg['response']:
-                            response_msg = {'response': [response]}
-                            response_request_id = int(response['requestid'])
-                            waiter = self._response_waiters.pop(
-                                    response_request_id, None)
+                if (not self._response_waiters
+                        and not self._has_message_waiters()):
+                    return
 
-                            if waiter is not None and not waiter.done():
+                # Read acknowledgements even when data is queued. A
+                # cancelled consumer may restore older data during recv.
+                try:
+                    msg = await self._receive()
+                except UnparsableMessage as exc:
+                    # Preserve FIFO delivery without failing acknowledgement
+                    # waiters. The next message consumer raises this marker.
+                    # Do not share this suspended reader frame with the
+                    # consumer via the exception traceback: code that clears
+                    # traceback frames can otherwise close the live reader.
+                    exc.__traceback__ = None
+                    self._buffer_message(exc)
+                    continue
+
+                if 'response' in msg:
+                    for response in msg['response']:
+                        response_msg = {'response': [response]}
+                        response_request_id = int(response['requestid'])
+                        waiter = self._response_waiters.pop(
+                                response_request_id, None)
+
+                        if waiter is not None and not waiter.done():
+                            waiter.set_result(response_msg)
+                        elif response_request_id < self._request_id:
+                            # This request was issued, but its waiter has
+                            # already completed, timed out, or been cancelled.
+                            # A late acknowledgement must not be mistaken for
+                            # a stream message or a response to a newer request.
+                            self.logger.warning(
+                                    'Ignoring late response for request %s: '
+                                    '%s',
+                                    response_request_id,
+                                    LazyLog(lambda msg=response_msg: redact_json(msg, stream=True)))
+                        # Preserve the historical behavior for malformed or
+                        # future response IDs: the sole request waiter receives
+                        # the response and raises UnexpectedResponse during
+                        # validation.
+                        elif len(self._response_waiters) == 1:
+                            _, waiter = self._response_waiters.popitem()
+                            if not waiter.done():
                                 waiter.set_result(response_msg)
-                            elif response_request_id < self._request_id:
-                                # This request was issued, but its waiter has
-                                # already completed, timed out, or been cancelled.
-                                # A late acknowledgement must not be mistaken for
-                                # a stream message or a response to a newer request.
-                                self.logger.warning(
-                                        'Ignoring late response for request %s: '
-                                        '%s',
-                                        response_request_id,
-                                        LazyLog(lambda msg=response_msg: redact_json(msg, stream=True)))
-                            # Preserve the historical behavior for malformed or
-                            # future response IDs: the sole request waiter receives
-                            # the response and raises UnexpectedResponse during
-                            # validation.
-                            elif len(self._response_waiters) == 1:
-                                _, waiter = self._response_waiters.popitem()
-                                if not waiter.done():
-                                    waiter.set_result(response_msg)
-                            else:
-                                self._buffer_message(response_msg)
-                    if 'response' not in msg:
-                        self._buffer_message(msg)
-                    elif 'data' in msg or 'notify' in msg:
-                        self._buffer_message({key: value for key, value in msg.items()
-                                              if key != 'response'})
+                        else:
+                            self._buffer_message(response_msg)
+                if 'response' not in msg:
+                    self._buffer_message(msg)
+                elif 'data' in msg or 'notify' in msg:
+                    self._buffer_message({key: value for key, value in msg.items()
+                                          if key != 'response'})
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
@@ -753,7 +761,6 @@ class StreamClient(EnumEnforcer):
                 self.logger.exception('Stream reader failed without an active waiter')
         finally:
             if self._reader_task is asyncio.current_task():
-                self._reader_wakeup.clear()
                 self._reader_task = None
 
     async def _send_request_and_await_response(
@@ -1087,6 +1094,15 @@ class StreamClient(EnumEnforcer):
                         'Stream message relabeling failed', exception)
                 return
 
+        # Flat quote rows can be copied with dict.copy for each subscriber.
+        # Check the shape once when multiple independent copies are needed.
+        flat_content = (self._copy_messages and len(handlers) >= 3
+                        and type(message) is dict and type(message.get('content')) is list
+                        and all(k == 'content' or type(v) in _JSON_ATOMIC_TYPES
+                                for k, v in message.items())
+                        and all(type(row) is dict and
+                                all(type(v) in _JSON_ATOMIC_TYPES for v in row.values())
+                                for row in message['content']))
         for index in range(dispatch_state.next_handler, len(handlers)):
             handler = handlers[index]
             # Apply backpressure before invoking a handler or creating a task.
@@ -1101,9 +1117,13 @@ class StreamClient(EnumEnforcer):
                 # their independent copies. Keep the wire message untouched
                 # so cancellation can safely resume a pending dispatch.
                 use_owned_message = owns_message and index == len(handlers) - 1
-                handler_message = (
-                    message if use_owned_message or not self._copy_messages
-                    else _copy_message(message))
+                if use_owned_message or not self._copy_messages:
+                    handler_message = message
+                elif flat_content:
+                    handler_message = message.copy()
+                    handler_message['content'] = [row.copy() for row in message['content']]
+                else:
+                    handler_message = _copy_message(message)
                 result = handler(handler_message)
                 if inspect.isawaitable(result):
                     task = self._schedule_handler(service, result)
@@ -1127,22 +1147,15 @@ class StreamClient(EnumEnforcer):
                 raise StreamClosedError('Stream connection replaced')
             await self._handle_message()
 
-    async def _handle_message(self):
-        # A reader may still be finishing handler cancellation after it has
-        # closed the socket. Do not queue a waiter that it can no longer serve.
-        if self._socket is None:
-            if self._connection_lost:
-                raise StreamClosedError('Stream connection lost')
-            raise ValueError('Socket not open. Did you forget to call login()?')
-        generation = self._connection_generation
+    async def _wait_for_message(self, generation):
         loop = asyncio.get_running_loop()
         waiter = loop.create_future()
         self._message_waiters.append(waiter)
-        if self._overflow_items:
-            self._deliver_message(self._pop_buffered_message())
-        self._ensure_reader()
+        self._ensure_reader(eager=not self._response_waiters)
 
         try:
+            if waiter.done() and asyncio.current_task().cancelling():
+                await asyncio.sleep(0)
             msg = await waiter
         except asyncio.CancelledError:
             # Cancellation can race with the reader delivering this waiter.
@@ -1162,11 +1175,20 @@ class StreamClient(EnumEnforcer):
                 pass
             await self._stop_reader_if_idle()
             raise
+        return msg
+
+    async def _handle_message(self):
+        # A reader may still be finishing handler cancellation after it has
+        # closed the socket. Do not queue a waiter that it can no longer serve.
+        if self._socket is None:
+            if self._connection_lost:
+                raise StreamClosedError('Stream connection lost')
+            raise ValueError('Socket not open. Did you forget to call login()?')
+        generation = self._connection_generation
+        if self._overflow_items:
+            msg = self._pop_buffered_message()
         else:
-            try:
-                self._message_waiters.remove(waiter)
-            except ValueError:
-                pass
+            msg = await self._wait_for_message(generation)
 
         if isinstance(msg, UnparsableMessage):
             raise msg
@@ -1262,7 +1284,7 @@ class StreamClient(EnumEnforcer):
             self._send_lock = asyncio.Lock()
             self._login_lock = asyncio.Lock()
             self._dispatch_lock = asyncio.Lock()
-            self._reader_wakeup = asyncio.Event()
+            self._inline_reads = 0
             self._service_handler_locks.clear()
             self._subscription_locks.clear()
         self._event_loop = loop

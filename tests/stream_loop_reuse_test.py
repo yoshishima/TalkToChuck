@@ -28,10 +28,7 @@ class StreamLoopReuseTest(unittest.TestCase):
             socket.recv.side_effect = incoming.get
             with patch('schwab.streaming.ws_client.connect', new=AsyncMock(return_value=socket)):
                 await stream.login()
-                reader = stream._reader_task
-                await asyncio.sleep(0)
-                self.assertIs(reader, stream._reader_task)
-                self.assertFalse(reader.done())
+                self.assertIsNone(stream._reader_task)
                 await stream.logout()
 
         asyncio.run(run())
@@ -41,7 +38,7 @@ class StreamLoopReuseTest(unittest.TestCase):
         stream = StreamClient(Mock())
 
         async def run():
-            stream._reader_wakeup.wait = AsyncMock(side_effect=RuntimeError('failed'))
+            stream._has_message_waiters = Mock(side_effect=RuntimeError('failed'))
             stream.logger = Mock()
             await stream._reader_loop()
             stream.logger.exception.assert_called_once()
