@@ -39,55 +39,6 @@ _MARKET_STREAM_SERVICES = frozenset((
     'SCREENER_OPTION'))
 
 
-def _build_secret_matcher(entries):
-    # Aho-Corasick: terminal links avoid copying all suffix outputs into nodes.
-    transitions = [{}]
-    failures = [0]
-    terminals = [None]
-    output_links = [0]
-    for index, (secret, _) in enumerate(entries):
-        node = 0
-        for char in secret:
-            child = transitions[node].get(char)
-            if child is None:
-                child = len(transitions)
-                transitions[node][char] = child
-                transitions.append({})
-                failures.append(0)
-                terminals.append(None)
-                output_links.append(0)
-            node = child
-        terminals[node] = index
-    pending = deque(transitions[0].values())
-    while pending:
-        node = pending.popleft()
-        for char, child in transitions[node].items():
-            pending.append(child)
-            fallback = failures[node]
-            while fallback and char not in transitions[fallback]:
-                fallback = failures[fallback]
-            failures[child] = transitions[fallback].get(char, 0)
-            target = failures[child]
-            output_links[child] = target if terminals[target] is not None else output_links[target]
-    return transitions, failures, terminals, output_links
-
-
-def _matching_secret_indices(matcher, message):
-    transitions, failures, terminals, output_links = matcher
-    found = set()
-    node = 0
-    for char in message:
-        while node and char not in transitions[node]:
-            node = failures[node]
-        node = transitions[node].get(char, 0)
-        output = node
-        while output:
-            if terminals[output] is not None:
-                found.add(terminals[output])
-            output = output_links[output]
-    return found
-
-
 def get_logger():
     return get_redacted_logger(__name__)
 
@@ -253,9 +204,9 @@ class LogRedactor:
         # registers new tokens under the same labels, so only the most recent
         # values are kept; superseded tokens have expired.
         self._persistent_by_label = defaultdict(deque)
-        self._sorted_redactions = None
-        self._secret_matcher = None
-        self._matcher_safe = False
+        self._by_length = {}
+        self._lengths = ()
+        self._registration_order = 0
         self._transient_limit_reached = False
 
     @_synchronized
@@ -283,9 +234,14 @@ class LogRedactor:
 
         self.label_counts[label] += 1
         self.redacted_strings[string] = (label, self.label_counts[label])
+        length = len(string)
+        if length not in self._by_length:
+            self._by_length[length] = {}
+            self._lengths = sorted(self._by_length, reverse=True)
+        self._by_length[length][string] = self._registration_order
+        self._registration_order += 1
         if persistent:
             self._remember_persistent(string, label)
-        self._sorted_redactions = None
         return True
 
     def _remember_persistent(self, string, label):
@@ -296,7 +252,11 @@ class LogRedactor:
             evicted = history.popleft()
             self._persistent_strings.discard(evicted)
             self.redacted_strings.pop(evicted, None)
-            self._sorted_redactions = None
+            bucket = self._by_length[len(evicted)]
+            del bucket[evicted]
+            if not bucket:
+                del self._by_length[len(evicted)]
+                self._lengths = sorted(self._by_length, reverse=True)
 
     @property
     @_synchronized
@@ -313,7 +273,12 @@ class LogRedactor:
         self.label_counts = defaultdict(int)
         for label, count in self.redacted_strings.values():
             self.label_counts[label] = max(self.label_counts[label], count)
-        self._sorted_redactions = None
+        self._by_length = {
+            length: retained for length, bucket in self._by_length.items()
+            if (retained := {s: order for s, order in bucket.items()
+                             if s in self._persistent_strings})
+        }
+        self._lengths = sorted(self._by_length, reverse=True)
         self._transient_limit_reached = False
 
     @_synchronized
@@ -322,32 +287,20 @@ class LogRedactor:
         Scans the string for secret strings and returns a sanitized version with
         the secrets replaced with placeholders.
         '''
-        if self._sorted_redactions is None:
-            self._sorted_redactions = sorted(
-                    self.redacted_strings.items(),
-                    key=lambda item: -len(item[0]))
-            self._secret_matcher = None
-            self._matcher_safe = not any(
-                _SENTINEL_RE.search(secret) for secret, _ in self._sorted_redactions)
-        if not self._sorted_redactions:
+        if not self.redacted_strings:
             return msg
-        if (len(self._sorted_redactions) > _SENTINEL_LIMIT
+        if (len(self.redacted_strings) > _SENTINEL_LIMIT
                 or _SENTINEL_RE.search(msg) is not None):
             return self._redact_in_place(msg)
 
-        # Phase 1 swaps each present string for a unique sentinel character,
-        # longest first, so shorter strings cannot match inside longer ones.
-        # Phase 2 swaps sentinels for placeholders, which are never rescanned.
-        entries = self._sorted_redactions
-        if len(entries) >= 100 and self._matcher_safe:
-            if self._secret_matcher is None:
-                self._secret_matcher = _build_secret_matcher(entries)
-            indices = _matching_secret_indices(self._secret_matcher, msg)
-            entries = [entries[index] for index in sorted(indices)]
+        # Replace longest first, and break equal-length ties by registration
+        # order. Only original text can match, never an inserted placeholder.
+        entries = self._matching_strings(msg)
         placeholders = []
-        for string, (label, count) in entries:
+        for string in entries:
             if string not in msg:
                 continue
+            label, count = self.redacted_strings[string]
             sentinel = chr(_SENTINEL_BASE + len(placeholders))
             if len(string) <= 4 and string.isdecimal():
                 msg, replacements = re.subn(
@@ -362,14 +315,34 @@ class LogRedactor:
             msg = msg.replace(chr(_SENTINEL_BASE + index), placeholder)
         return msg
 
+    def _matching_strings(self, msg):
+        for length in self._lengths:
+            if length > len(msg):
+                continue
+            bucket = self._by_length[length]
+            # Native substring searches are cheap for small groups. For a
+            # large group, look up windows in the log line once per length.
+            if len(bucket) < 64:
+                yield from (string for string in bucket if string in msg)
+            else:
+                matches = set()
+                for start in range(len(msg) - length + 1):
+                    candidate = msg[start:start + length]
+                    if candidate in bucket:
+                        matches.add(candidate)
+                yield from sorted(matches, key=bucket.__getitem__)
+
     def _placeholder(self, label, count):
         return '<REDACTED {}{}>'.format(
             label, '-{}'.format(count) if self.label_counts[label] > 1 else '')
 
     def _redact_in_place(self, msg):
         # Fallback for messages that already contain private-use characters.
-        for string, (label, count) in self._sorted_redactions:
-            if string in msg:
+        for length in self._lengths:
+            for string in self._by_length[length]:
+                if string not in msg:
+                    continue
+                label, count = self.redacted_strings[string]
                 if len(string) <= 4 and string.isdecimal():
                     msg = re.sub(
                         r'(?<![\d.])' + re.escape(string) + r'(?![\d.])',

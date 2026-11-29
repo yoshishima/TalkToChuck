@@ -46,16 +46,15 @@ class RedactorTest(unittest.TestCase):
             self.redactor.redact('secret-A message secret-B'))
 
     @no_duplicates
-    def test_sorted_redactions_are_cached_until_registration(self):
-        self.redactor.register('secret-A', 'SECRET')
-        with patch('builtins.sorted', wraps=sorted) as sorted_mock:
-            self.redactor.redact('first line')
-            self.redactor.redact('second line')
-            self.assertEqual(1, sorted_mock.call_count)
-
-            self.redactor.register('secret-B', 'SECRET')
-            self.redactor.redact('third line')
-            self.assertEqual(2, sorted_mock.call_count)
+    def test_growing_index_preserves_overlap_order_and_releases_transients(self):
+        self.redactor.register('bcd', 'FIRST')
+        self.redactor.register('abc', 'SECOND', persistent=False)
+        for i in range(100):
+            self.redactor.register(f'{i:03}', 'NUMBER', persistent=False)
+            self.assertEqual(self.redactor.redact('abcd'), 'a<REDACTED FIRST>')
+        self.redactor.clear_transient()
+        self.assertEqual(self.redactor.redact('abc bcd 099'), 'abc <REDACTED FIRST> 099')
+        self.assertEqual(list(self.redactor._by_length[3]), ['bcd'])
 
     @no_duplicates
     def test_transient_redactions_are_bounded_and_clearable(self):
