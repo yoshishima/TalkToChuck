@@ -83,7 +83,7 @@ class StreamIsolationTest(unittest.IsolatedAsyncioTestCase):
         client, _ = self.make_client([])
         handler = Mock()
         client.add_account_activity_handler(handler)
-        client._overflow_items.append({'data': [None, {}, {'service': []},
+        client._buffer_message({'data': [None, {}, {'service': []},
             {'service': 'ACCT_ACTIVITY', 'content': []}],
             'notify': [{}, {'service': 'ACCT_ACTIVITY', 'content': []}]})
         with self.assertLogs('schwab.streaming', level='WARNING'):
@@ -146,6 +146,24 @@ class StreamIsolationTest(unittest.IsolatedAsyncioTestCase):
             consume(), client.level_one_equity_subs(['SYN'])), timeout=3)
         self.assertLess(seen[0][1], len(frames))
         self.assertEqual(list(range(len(frames))), [seq for seq, _ in seen])
+
+    async def test_byte_budget_applies_to_decoded_data_and_parse_errors(self):
+        for raw in (json.dumps({'data': [{'service': 'X', 'content': list(range(300))}]}),
+                    '{' + 'x' * 3000):
+            client, socket = self.make_client([raw], max_pending_message_bytes=1024)
+            with self.assertRaises(StreamBufferOverflowError):
+                await client.level_one_equity_subs(['SPY'])
+            socket.close.assert_awaited_once()
+            self.assertEqual(client._pending_message_bytes, 0)
+
+    async def test_draining_releases_byte_budget(self):
+        client, _ = self.make_client([json.dumps({'notify': []})],
+                                     max_pending_message_bytes=512)
+        for _ in range(3):
+            await client.level_one_equity_subs(['SPY'])
+            self.assertGreater(client._pending_message_bytes, 0)
+            await client.handle_message()
+            self.assertEqual(client._pending_message_bytes, 0)
 
     async def test_invalid_capacity(self):
         for value in (0, -1, True, 1.5, None):

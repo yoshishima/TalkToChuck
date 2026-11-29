@@ -706,7 +706,11 @@ number of seconds.
 
 ``StreamClient(max_pending_messages=1000)`` limits queued incoming messages,
 including parse-error markers, while acknowledgements are outstanding. The
-limit must be a positive integer. Handler-task backpressure is separate from
+count limit and the byte limit must be positive integers.
+``max_pending_message_bytes`` defaults to 32 MiB and limits the estimated size
+of queued decoded objects, including keys and values. Parse errors are charged
+for their raw payload. Custom decoder objects contribute their shallow size.
+Handler-task backpressure is separate from
 this buffer. Acknowledgements can still be read when the buffer is exactly full.
 If another message would exceed the limit, pending callers receive
 ``StreamBufferOverflowError`` (a ``StreamClosedError``), the connection closes,

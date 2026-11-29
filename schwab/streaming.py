@@ -8,6 +8,7 @@ import httpx2 as httpx
 import inspect
 import json
 import math
+import sys
 import warnings
 
 from websockets.asyncio import client as ws_client
@@ -226,6 +227,25 @@ class _Handler:
         return new_msg
 
 
+def _message_size(message):
+    """Estimate retained bytes in a decoded JSON tree or parse-error marker."""
+    pending = [message.raw_msg if isinstance(message, UnparsableMessage) else message]
+    seen = set()
+    size = 0
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        size += sys.getsizeof(value)
+        if isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    return size
+
+
 class _PendingMessage(dict):
     '''A received message whose handler dispatch can resume after cancellation.'''
     def __init__(self, message):
@@ -242,6 +262,7 @@ class StreamClient(EnumEnforcer):
     def __init__(self, client, *, account_id=None,
                  enforce_enums=True, ssl_context=None, response_timeout=30.0,
                  max_pending_handler_tasks=100, max_pending_messages=1000,
+                 max_pending_message_bytes=32 * 1024 * 1024,
                  offload_sync_preferences=False, on_handler_error=None,
                  sequential_handler_services=(), copy_messages=True,
                  max_symbols_per_request=500, log_stream_payloads=False):
@@ -278,6 +299,10 @@ class StreamClient(EnumEnforcer):
         if type(max_pending_messages) is not int or max_pending_messages <= 0:
             raise ValueError('max_pending_messages must be a positive int')
         self._max_pending_messages = max_pending_messages
+        if type(max_pending_message_bytes) is not int or max_pending_message_bytes <= 0:
+            raise ValueError('max_pending_message_bytes must be a positive int')
+        self._max_pending_message_bytes = max_pending_message_bytes
+        self._pending_message_bytes = 0
 
         if (type(max_pending_handler_tasks) is not int
                 or max_pending_handler_tasks <= 0):
@@ -593,16 +618,32 @@ class StreamClient(EnumEnforcer):
             await self._stop_reader()
         finally:
             self._overflow_items.clear()
+            self._pending_message_bytes = 0
             try:
                 await self._stop_handler_tasks()
             finally:
                 if socket is not None:
                     await socket.close()
 
-    def _buffer_message(self, message):
-        if len(self._overflow_items) >= self._max_pending_messages:
+    def _buffer_message(self, message, *, restore=False):
+        if not restore and len(self._overflow_items) >= self._max_pending_messages:
             raise StreamBufferOverflowError('Pending stream message buffer is full')
-        self._overflow_items.append(message)
+        # The reader delivers the head to a waiting consumer before its next
+        # receive. Only measure messages that actually need to wait in memory.
+        immediate = not self._overflow_items and self._has_message_waiters()
+        size = 0 if immediate else _message_size(message)
+        if not restore and self._pending_message_bytes + size > self._max_pending_message_bytes:
+            raise StreamBufferOverflowError('Pending stream message byte limit exceeded')
+        if restore:
+            self._overflow_items.appendleft((message, size))
+        else:
+            self._overflow_items.append((message, size))
+        self._pending_message_bytes += size
+
+    def _pop_buffered_message(self):
+        message, size = self._overflow_items.popleft()
+        self._pending_message_bytes -= size
+        return message
 
     async def _reader_loop(self):
         try:
@@ -612,9 +653,9 @@ class StreamClient(EnumEnforcer):
                 while True:
                     delivered = False
                     while self._overflow_items:
-                        if not self._deliver_message(self._overflow_items[0]):
+                        if not self._has_message_waiters():
                             break
-                        self._overflow_items.popleft()
+                        self._deliver_message(self._pop_buffered_message())
                         delivered = True
 
                     if (self._response_waiters and self._dispatch_lock.locked()
@@ -1092,7 +1133,7 @@ class StreamClient(EnumEnforcer):
         waiter = loop.create_future()
         self._message_waiters.append(waiter)
         if self._overflow_items:
-            self._deliver_message(self._overflow_items.popleft())
+            self._deliver_message(self._pop_buffered_message())
         self._ensure_reader()
 
         try:
@@ -1108,7 +1149,7 @@ class StreamClient(EnumEnforcer):
                 except BaseException:
                     pass
                 else:
-                    self._overflow_items.appendleft(delivered_message)
+                    self._buffer_message(delivered_message, restore=True)
             try:
                 self._message_waiters.remove(waiter)
             except ValueError:
@@ -1161,7 +1202,7 @@ class StreamClient(EnumEnforcer):
             # at the next uncalled handler instead of dropping it or repeating
             # handlers that already ran.
             if generation == self._connection_generation:
-                self._overflow_items.appendleft(msg)
+                self._buffer_message(msg, restore=True)
             await self._stop_reader_if_idle()
             raise
 

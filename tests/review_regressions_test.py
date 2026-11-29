@@ -164,21 +164,19 @@ class StreamLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
     def buffer_messages(self, count):
         self.client._socket = self.socket()
-        self.client._overflow_items.extend([
-            {'data': [{'service': 'CHART_EQUITY', 'sequence': index,
-                       'content': [{'4': 123.45}]}]}
-            for index in range(count)])
+        for index in range(count):
+            self.client._buffer_message({'data': [{'service': 'CHART_EQUITY',
+                'sequence': index, 'content': [{'4': 123.45}]}]})
 
     async def test_cancelled_delivery_preserves_fifo(self):
         self.buffer_messages(2)
         seen = []
         self.client.add_chart_equity_handler(lambda msg: seen.append(msg['sequence']))
-        messages = list(self.client._overflow_items)
-        self.client._overflow_items.clear()
+        messages = [self.client._pop_buffered_message() for _ in range(2)]
 
         async def deliver_and_cancel():
             self.client._deliver_message(messages[0])
-            self.client._overflow_items.extend(messages[1:])
+            self.client._buffer_message(messages[1])
             consumer.cancel()
 
         with patch.object(self.client, '_reader_loop', deliver_and_cancel):
@@ -233,7 +231,7 @@ class StreamLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelled_delivery_is_not_restored_after_disconnect(self):
         self.buffer_messages(1)
-        message = self.client._overflow_items.popleft()
+        message = self.client._pop_buffered_message()
 
         async def disconnect_and_cancel():
             self.client._deliver_message(message)
@@ -449,7 +447,7 @@ class StreamLifecycleTest(unittest.IsolatedAsyncioTestCase):
     async def test_notification_handlers_receive_independent_messages(self):
         self.client._socket = self.socket()
         message = {'service': 'CHART_EQUITY', 'content': {'value': 123.45}}
-        self.client._overflow_items.append({'notify': [message]})
+        self.client._buffer_message({'notify': [message]})
         seen = []
         self.client.add_chart_equity_handler(
             lambda msg: msg['content'].update(value=0))
@@ -466,7 +464,7 @@ class StreamLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 self.buffer_messages(1)
                 # Keep the queued wire message itself, plus a snapshot, so
                 # the final assertion can detect mutation of the original.
-                wire = self.client._overflow_items[0]
+                wire, _ = self.client._overflow_items[0]
                 original = copy.deepcopy(wire)
                 seen = []
 

@@ -5904,7 +5904,7 @@ class StreamClientTest(IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await handle_task
 
-        self.assertEqual(self.client._overflow_items.pop(), stream_item)
+        self.assertEqual(self.client._pop_buffered_message(), stream_item)
 
     @no_duplicates
     @patch('schwab.streaming.ws_client.connect', new_callable=AsyncMock)

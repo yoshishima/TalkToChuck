@@ -20,7 +20,7 @@ class StreamRegistrationTest(unittest.IsolatedAsyncioTestCase):
                     await client.login()
                     client.add_chart_equity_handler(handler)
                     handler.reset_mock()
-                    client._overflow_items.append({'data': [{
+                    client._buffer_message({'data': [{
                         'service': 'CHART_EQUITY', 'content': [{'5': 123.45}]}]})
                     await client.handle_message()
                     handler.assert_called_once()
