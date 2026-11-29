@@ -299,7 +299,9 @@ class ProtocolFeatureTests(unittest.IsolatedAsyncioTestCase):
             {'service': 'B', 'command': 'Y', 'parameters': {}}])
         self.assertEqual([r['response'][0]['requestid'] for r in result], ['0', '1'])
         self.assertEqual(len(json.loads(socket.send.await_args.args[0])['requests']), 2)
-        self.assertEqual(client._pop_buffered_message()['data'][0]['service'], 'UNKNOWN')
+        self.assertEqual(len(client._overflow_items), 1)
+        await client.handle_message()
+        self.assertNotIn('UNKNOWN', client._handlers)
 
 class MixedFieldsTests(unittest.IsolatedAsyncioTestCase):
     async def test_mixed_numeric_strings_and_ints_are_normalized(self):

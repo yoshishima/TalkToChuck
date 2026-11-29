@@ -1077,7 +1077,7 @@ class StreamClient(EnumEnforcer):
                                  label_message=False):
         generation = self._connection_generation
         if dispatch_state.handlers is None:
-            dispatch_state.handlers = tuple(self._handlers[service])
+            dispatch_state.handlers = tuple(self._handlers.get(service, ()))
         handlers = dispatch_state.handlers
         owns_message = False
         if label_message and handlers:
