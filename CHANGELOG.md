@@ -3,6 +3,10 @@
 Notable changes to this fork are summarized below. For the complete history,
 see the repository's commits and tags.
 
+## 1.7.10 — 2026-12-07
+
+- Raise the minimum Authlib version to 1.9.11 and HTTPX2 to 2.18.1.
+
 ## 1.7.9 — 2026-11-21
 
 - Share eligible token-refresh failures across overlapping requests and isolate
