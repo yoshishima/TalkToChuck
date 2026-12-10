@@ -5731,9 +5731,56 @@ class StreamClientTest(IsolatedAsyncioTestCase):
         async_handler = AsyncMock()
         self.client.add_chart_equity_handler(handler)
         self.client.add_chart_equity_handler(async_handler)
-        await self.client.handle_message()
+        with self.assertNoLogs('schwab.streaming', level='WARNING'):
+            await self.client.handle_message()
         handler.assert_not_called()
         async_handler.assert_not_called()
+
+    @no_duplicates
+    @patch('schwab.streaming.ws_client.connect', new_callable=AsyncMock)
+    async def test_notify_admin_notification_logged_and_dispatched(
+            self, ws_connect):
+        socket = await self.login_and_get_socket(ws_connect)
+        entry = {
+            'service': 'ADMIN',
+            'timestamp': 1591499624412,
+            'content': {'code': 30, 'msg': 'stop streaming'}
+        }
+        socket.recv.side_effect = [json.dumps({'notify': [entry]})]
+
+        handler = Mock()
+        self.client.add_admin_handler(handler)
+        with self.assertLogs('schwab.streaming', level='WARNING') as logs:
+            await self.client.handle_message()
+
+        handler.assert_called_once_with(entry)
+        self.assertEqual(1, len(logs.output))
+        self.assertIn('Received stream notification', logs.output[0])
+        self.assertIn('stop streaming', logs.output[0])
+
+    @no_duplicates
+    @patch('schwab.streaming.ws_client.connect', new_callable=AsyncMock)
+    async def test_notify_logged_when_connection_closes_before_dispatch(
+            self, ws_connect):
+        from websockets.exceptions import ConnectionClosed
+        socket = await self.login_and_get_socket(ws_connect)
+        notification = {'notify': [{
+            'service': 'ADMIN',
+            'content': {'code': 30, 'msg': 'stop streaming'}
+        }]}
+        # The reader reads the notification while awaiting the SUBS
+        # acknowledgment, then the close, which discards the notification.
+        socket.recv.side_effect = [
+            json.dumps(notification), ConnectionClosed(None, None)]
+
+        handler = Mock()
+        self.client.add_admin_handler(handler)
+        with self.assertLogs('schwab.streaming', level='WARNING') as logs:
+            with self.assertRaises(schwab.streaming.StreamClosedError):
+                await self.client.chart_equity_subs(['GOOG'])
+
+        handler.assert_not_called()
+        self.assertIn('Received stream notification', '\n'.join(logs.output))
 
     @no_duplicates
     @patch('schwab.streaming.ws_client.connect', new_callable=AsyncMock)
@@ -5750,9 +5797,10 @@ class StreamClientTest(IsolatedAsyncioTestCase):
         with self.assertLogs('schwab.streaming', level='WARNING') as logs:
             await self.client.handle_message()
 
-        self.assertIn(
-            'Ignoring stream entry without a valid service',
-            '\n'.join(logs.output))
+        # Logged once on receipt, not again when dispatch skips it.
+        self.assertEqual(1, len(logs.output))
+        self.assertIn('Received stream notification', logs.output[0])
+        self.assertIn('stop streaming', logs.output[0])
 
     @no_duplicates
     @patch('schwab.streaming.ws_client.connect', new_callable=AsyncMock)
