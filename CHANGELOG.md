@@ -3,6 +3,12 @@
 Notable changes to this fork are summarized below. For the complete history,
 see the repository's commits and tags.
 
+## 1.7.11 — 2026-12-10
+
+- Log stream notifications other than heartbeats at WARNING when they are
+  received, so a notice that precedes a disconnect is not lost, and add
+  `add_admin_handler()` for `ADMIN` notifications.
+
 ## 1.7.10 — 2026-12-07
 
 - Raise the minimum Authlib version to 1.9.11 and HTTPX2 to 2.18.1.

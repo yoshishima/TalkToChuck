@@ -233,6 +233,15 @@ class _Handler:
         return new_msg
 
 
+class _UnlabeledHandler(_Handler):
+    '''Delivers entries as sent, for services without numeric field keys.'''
+    def __init__(self, func):
+        super().__init__(func, None)
+
+    def label_message(self, msg):
+        return msg
+
+
 def _message_size(message):
     """Estimate retained bytes in a decoded JSON tree or parse-error marker."""
     pending = [message.raw_msg if isinstance(message, UnparsableMessage) else message]
@@ -446,6 +455,14 @@ class StreamClient(EnumEnforcer):
             self.logger.debug(
                 'Receive %s: Returning message from stream: %s',
                 self.req_num(), LazyLog(lambda: redact_json(ret, stream=True)))
+
+        # Schwab may explain a stop or disconnect in a notification. Log it on
+        # receipt, because a close read next discards undispatched messages.
+        for entry in ret.get('notify', ()):
+            if isinstance(entry, dict) and 'heartbeat' not in entry:
+                self.logger.warning(
+                    'Received stream notification: %s',
+                    LazyLog(lambda entry=entry: redact_json(entry, stream=True)))
 
         return ret
 
@@ -1215,7 +1232,8 @@ class StreamClient(EnumEnforcer):
                     await self._dispatch_handlers(
                         entry['service'], entry, dispatch_state=msg,
                         label_message=label_message)
-                else:
+                elif label_message:
+                    # Data entries only: _receive() already logged notifications.
                     self.logger.warning(
                             'Ignoring stream entry without a valid service: '
                             '%s',
@@ -1364,6 +1382,18 @@ class StreamClient(EnumEnforcer):
         finally:
             if generation == self._connection_generation:
                 await self._close_connection()
+
+    ##########################################################################
+    # ADMIN notifications
+
+    def add_admin_handler(self, handler):
+        '''
+        Adds a handler for ``ADMIN`` notifications, such as a notice that
+        Schwab has stopped streaming. Handlers receive each notification entry
+        as Schwab sent it, without field relabeling. Notifications are also
+        logged at ``WARNING`` when received. See :ref:`stream_notifications`.
+        '''
+        self._add_handler('ADMIN', _UnlabeledHandler(handler))
 
     ##########################################################################
     # ACCT_ACTIVITY

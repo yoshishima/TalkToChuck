@@ -288,6 +288,25 @@ Handlers should take a single argument representing the stream message received:
       print(json.dumps(msg, indent=4))
 
 
+.. _stream_notifications:
+
+--------------------
+Stream Notifications
+--------------------
+
+Besides heartbeats, Schwab can send notifications that are not tied to a
+subscription, for example to say that it has stopped streaming. The client logs
+each one at ``WARNING`` on the ``schwab.streaming`` logger as soon as it is
+received. A notification can precede a disconnect, and logging it on receipt
+keeps it from being lost if the connection closes before ``handle_message()``
+dispatches it. Heartbeats are not logged.
+
+To act on ``ADMIN`` notifications, register a handler. It receives each entry
+unchanged, as Schwab sent it.
+
+.. automethod:: schwab.streaming.StreamClient.add_admin_handler
+
+
 ---------------------
 Data Field Relabeling
 ---------------------
