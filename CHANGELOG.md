@@ -3,7 +3,7 @@
 Notable changes to this fork are summarized below. For the complete history,
 see the repository's commits and tags.
 
-## Unreleased
+## 1.7.12 — 2026-12-11
 
 - Snapshot queued orders, support withdrawal before transmission and preserve
   in-flight results. Pace HTTPX2 mutations after authentication. Drain order
