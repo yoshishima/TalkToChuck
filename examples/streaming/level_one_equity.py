@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import pprint
 
 from schwab.streaming import StreamClient
@@ -42,7 +43,7 @@ class MyStreamConsumer:
             schwab.auth.client_from_token_file, self.token_path,
             api_key=self.api_key, app_secret=self.client_secret, asyncio=True)
 
-        self.stream_client = StreamClient(self.schwab_client)
+        self.stream_client = StreamClient(self.schwab_client, offload_logging=True)
 
         # The streaming client wants you to add a handler for every service type
         self.stream_client.add_level_one_equity_handler(
@@ -50,7 +51,16 @@ class MyStreamConsumer:
 
     async def stream(self):
         await self.stream_client.login()  # Log into the streaming service
+        try:
+            await self._consume()
+        finally:
+            try:
+                async with asyncio.timeout(5):
+                    await self.stream_client.logout()
+            except Exception:
+                logging.getLogger(__name__).warning('Stream logout failed', exc_info=True)
 
+    async def _consume(self):
         await self.stream_client.level_one_equity_subs(self.symbols)
 
         # Propagate output errors even if dispatch is waiting for queue space.
@@ -82,10 +92,8 @@ async def main():
     consumer = MyStreamConsumer(api_key=API_KEY, client_secret=CLIENT_SECRET, callback_url=CALLBACK_URL)
 
     await consumer.initialize()
-    try:
+    async with consumer.schwab_client:
         await consumer.stream()
-    finally:
-        await consumer.schwab_client.close_async_session()
 
 if __name__ == '__main__':
     asyncio.run(main())

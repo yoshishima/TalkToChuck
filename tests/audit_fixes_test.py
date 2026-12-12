@@ -84,6 +84,7 @@ class LoggingNeverRaisesTest(unittest.IsolatedAsyncioTestCase):
         try:
             with self.assertLogs(logger, level=logging.DEBUG):
                 await stream.handle_message()
+                await stream.flush_diagnostics()
         finally:
             logger.setLevel(old)
             await stream._close_connection()
@@ -381,6 +382,7 @@ class TokenPathPreflightTest(unittest.TestCase):
                 'SYNTHETIC-KEY', 'SYNTHETIC-SECRET', 'https://127.0.0.1:8182',
                 'token.json', None))
         manual.assert_called_once()
+        manual.return_value.close_session.assert_called_once_with()
         self.assertIn('RedirectServerTimeoutError: no server', output.getvalue())
 
         with patch('schwab.auth.client_from_login_flow', side_effect=OSError('write failed')), \

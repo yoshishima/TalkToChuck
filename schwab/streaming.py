@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from enum import Enum
 
 import asyncio
@@ -7,6 +8,7 @@ import copy
 import httpx2 as httpx
 import inspect
 import json
+import logging
 import math
 import sys
 import warnings
@@ -242,12 +244,18 @@ class _UnlabeledHandler(_Handler):
         return msg
 
 
-def _message_size(message):
-    """Estimate retained bytes in a decoded JSON tree or parse-error marker."""
+def _message_size_chunks(message):
+    """Count retained bytes in bounded batches, counting shared objects once."""
     pending = [message.raw_msg if isinstance(message, UnparsableMessage) else message]
     seen = set()
     size = 0
+    remaining = 2048
     while pending:
+        if not remaining:
+            yield size
+            size = 0
+            remaining = 2048
+        remaining -= 1
         value = pending.pop()
         if id(value) in seen:
             continue
@@ -258,6 +266,17 @@ def _message_size(message):
             pending.extend(value.values())
         elif isinstance(value, (list, tuple)):
             pending.extend(value)
+    yield size
+
+
+async def _measure_message(message, limit):
+    size = 0
+    for index, chunk in enumerate(_message_size_chunks(message)):
+        if index:
+            await asyncio.sleep(0)
+        size += chunk
+        if size > limit:
+            raise StreamBufferOverflowError('Pending stream message byte limit exceeded')
     return size
 
 
@@ -272,15 +291,63 @@ class _PendingMessage(dict):
         self.handlers = None
 
 
+class _BackgroundCalls:
+    """Bound optional diagnostic work and preserve emission order."""
+
+    def __init__(self):
+        self.pending = deque(maxlen=64)
+        self.dropped = 0
+        self.worker = None
+
+    def submit(self, func, *args, **kwargs):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return func(*args, **kwargs)
+        if len(self.pending) == self.pending.maxlen:
+            self.dropped += 1
+        self.pending.append((func, args, kwargs))
+        if self.worker is None or self.worker.done():
+            self.worker = loop.create_task(self._drain())
+
+    async def _drain(self):
+        while self.pending:
+            func, args, kwargs = self.pending.popleft()
+            try:
+                await asyncio.to_thread(func, *args, **kwargs)
+            except Exception as exc:
+                asyncio.get_running_loop().call_exception_handler({
+                    'message': 'Stream diagnostic callback failed', 'exception': exc})
+
+
+class _BackgroundLogger(logging.LoggerAdapter):
+    def __init__(self, logger, calls):
+        super().__init__(logger, {})
+        self.calls = calls
+
+    def __getattr__(self, name):
+        return getattr(self.logger, name)
+
+    def log(self, level, msg, *args, **kwargs):
+        if self.isEnabledFor(level):
+            if kwargs.get('exc_info') is True:
+                kwargs['exc_info'] = sys.exc_info()
+            # The original logger still applies all its redaction filters.
+            self.calls.submit(self.logger.log, level, msg, *args, **kwargs)
+
+
 class StreamClient(EnumEnforcer):
 
     def __init__(self, client, *, account_id=None,
                  enforce_enums=True, ssl_context=None, response_timeout=30.0,
                  max_pending_handler_tasks=100, max_pending_messages=1000,
                  max_pending_message_bytes=32 * 1024 * 1024,
-                 offload_sync_preferences=False, on_handler_error=None,
+                 offload_sync_preferences=None, on_handler_error=None,
                  sequential_handler_services=(), copy_messages=True,
-                 max_symbols_per_request=500, log_stream_payloads=False):
+                 max_symbols_per_request=500, log_stream_payloads=False,
+                 send_timeout=None, shutdown_timeout=5.0, handler_timeout=None,
+                 handler_limits=None, offload_sync_handlers=False,
+                 offload_logging=True):
         super().__init__(enforce_enums)
 
         if type(copy_messages) is not bool:
@@ -307,6 +374,8 @@ class StreamClient(EnumEnforcer):
             raise ValueError('sequential_handler_services must contain strings')
         self._service_handler_locks = {}
 
+        if offload_sync_preferences is None:
+            offload_sync_preferences = isinstance(client, Client)
         if type(offload_sync_preferences) is not bool:
             raise ValueError('offload_sync_preferences must be a bool')
         self._offload_sync_preferences = offload_sync_preferences
@@ -318,18 +387,42 @@ class StreamClient(EnumEnforcer):
             raise ValueError('max_pending_message_bytes must be a positive int')
         self._max_pending_message_bytes = max_pending_message_bytes
         self._pending_message_bytes = 0
+        self._measuring_frame = False
 
         if (type(max_pending_handler_tasks) is not int
                 or max_pending_handler_tasks <= 0):
             raise ValueError('max_pending_handler_tasks must be a positive int')
 
-        if response_timeout is not None and (
-                type(response_timeout) not in (int, float)
-                or not math.isfinite(response_timeout)
-                or response_timeout <= 0):
-            raise ValueError(
-                'response_timeout must be None or a positive, finite number '
-                'of seconds')
+        for name, value in (('response_timeout', response_timeout),
+                            ('send_timeout', send_timeout),
+                            ('shutdown_timeout', shutdown_timeout),
+                            ('handler_timeout', handler_timeout)):
+            if value is None and name != 'shutdown_timeout':
+                continue
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or value <= 0):
+                raise ValueError(f'{name} must be a positive, finite number of seconds')
+        self._send_timeout = send_timeout
+        self._shutdown_timeout = shutdown_timeout
+        self._handler_timeout = handler_timeout
+        self._shutdown_task = None
+        self._overflow_error = None
+        self._drain_count = 0
+        self._drain_started = 0
+        if type(offload_sync_handlers) is not bool or type(offload_logging) is not bool:
+            raise ValueError('offload_sync_handlers and offload_logging must be bools')
+        self._offload_sync_handlers = offload_sync_handlers
+        self._handler_limits = (dict(handler_limits) if handler_limits is not None
+                                else {'ACCT_ACTIVITY': 8, 'ADMIN': 2})
+        if any(not isinstance(k, str) or type(v) is not int or v <= 0
+               for k, v in self._handler_limits.items()):
+            raise ValueError('handler_limits must map service names to positive integers')
+        self._service_slots = {}
+        self._handler_capacity = {}
+        self._dispatch_queues = {}
+        self._dispatch_workers = set()
+        self._deferred_count = 0
+        self._deferred_bytes = 0
 
         if account_id is not None:
             warnings.warn(
@@ -373,6 +466,9 @@ class StreamClient(EnumEnforcer):
 
         # Logging-related fields
         self.logger = get_logger()
+        self._diagnostics = _BackgroundCalls()
+        if offload_logging:
+            self.logger = _BackgroundLogger(self.logger, self._diagnostics)
         self.request_number = 0
 
         # Initialize the JSON parser to be the naive parser which directly calls
@@ -405,6 +501,7 @@ class StreamClient(EnumEnforcer):
 
     async def _send(self, obj):
         if self._socket is None:
+            self._raise_overflow()
             if self._connection_lost:
                 raise StreamClosedError('Stream connection lost')
             raise ValueError(
@@ -426,6 +523,7 @@ class StreamClient(EnumEnforcer):
         '''Read and decode one frame from the socket. Buffered messages are
         delivered by the reader loop, not here.'''
         if self._socket is None:
+            self._raise_overflow()
             if self._connection_lost:
                 raise StreamClosedError('Stream connection lost')
             raise ValueError(
@@ -516,6 +614,7 @@ class StreamClient(EnumEnforcer):
         self._socket = await ws_client.connect(
                 wss_url, **websocket_connect_args)
         self._connection_lost = False
+        self._overflow_error = None
 
 
     def _make_request(self, *, service, command, parameters):
@@ -596,7 +695,7 @@ class StreamClient(EnumEnforcer):
         waiter.set_result(msg)
         return True
 
-    async def _stop_reader(self):
+    async def _stop_reader(self, failure=None):
         task = self._reader_task
         if (task is not None and not task.done()
                 and task is not asyncio.current_task()):
@@ -606,18 +705,24 @@ class StreamClient(EnumEnforcer):
             except asyncio.CancelledError:
                 pass
 
-        for waiter in self._response_waiters.values():
-            if not waiter.done():
-                waiter.set_exception(StreamClosedError('Stream connection closed'))
-        for waiter in self._message_waiters:
-            if not waiter.done():
-                waiter.set_exception(StreamClosedError('Stream connection closed'))
+        self._fail_waiters(failure)
+
+    def _fail_waiters(self, failure):
+        delivered = False
+        for waiters in (self._response_waiters.values(), self._message_waiters):
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.set_exception(failure or StreamClosedError('Stream connection closed'))
+                    delivered = True
         self._response_waiters.clear()
         self._message_waiters.clear()
+        return delivered
 
     async def _stop_reader_if_idle(self):
         task = self._reader_task
-        if (not self._response_waiters and not self._has_message_waiters()
+        if (self._socket is not None and not self._measuring_frame
+                and not self._response_waiters
+                and not self._has_message_waiters()
                 and task is not None and not task.done()
                 and task is not asyncio.current_task()):
             # Cancelling a reader blocked in recv() must not lose or reorder
@@ -634,38 +739,83 @@ class StreamClient(EnumEnforcer):
             if self._response_waiters or self._has_message_waiters():
                 self._ensure_reader()
 
-    async def _stop_handler_tasks(self):
-        # A handler may itself initiate logout or reconnect.
-        tasks = self._handler_tasks - {asyncio.current_task()}
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-            if tasks & self._handler_tasks:
-                # Already-finished tasks may still have queued slot-release callbacks.
-                await asyncio.sleep(0)
+    def _raise_overflow(self):
+        if self._overflow_error is not None:
+            raise StreamBufferOverflowError(self._overflow_error)
 
-    async def _close_connection(self):
+    async def _finish_close(self, socket, close_task, tasks):
+        if close_task is not None:
+            tasks.add(close_task)
+        _, pending = await asyncio.wait(tasks, timeout=self._shutdown_timeout)
+        if close_task in pending:
+            transport = getattr(socket, 'transport', None)
+            if isinstance(transport, asyncio.WriteTransport):
+                transport.abort()
+        for task in pending:
+            # An uncooperative old handler must not occupy capacity on relogin.
+            self._release_handler_capacity(task)
+            task.cancel()
+        if pending:
+            self.logger.warning('Stream shutdown deadline reached with %s pending tasks',
+                                len(pending))
+        if close_task is not None and close_task.done() and not close_task.cancelled():
+            try:
+                close_task.result()
+            except Exception:
+                self.logger.exception('Failed to close the old stream socket')
+
+    async def _close_connection(self, failure=None):
+        owner = asyncio.current_task()
+        if self._shutdown_task is not None and not self._shutdown_task.done():
+            if owner not in self._handler_tasks and owner not in self._dispatch_workers:
+                await asyncio.shield(self._shutdown_task)
+            return
         self._connection_generation += 1
         socket, self._socket = self._socket, None
-        try:
-            await self._stop_reader()
-        finally:
-            self._overflow_items.clear()
-            self._pending_message_bytes = 0
+        # Detach the socket before waking callers. In particular, a handler
+        # unwinding a request must never cancel and await this closing reader.
+        self._overflow_items.clear()
+        self._pending_message_bytes = 0
+        self._service_handler_locks.clear()
+        self._dispatch_queues.clear()
+        self._deferred_count = self._deferred_bytes = 0
+        handlers = (self._handler_tasks | self._dispatch_workers) - {owner}
+        if self._reader_task is not None and self._reader_task is not owner:
+            handlers.add(self._reader_task)
+            self._reader_task = None
+        close_task = asyncio.ensure_future(socket.close()) if socket is not None else None
+        for task in handlers:
+            task.cancel()
+        self._fail_waiters(failure)
+        if handlers or close_task is not None:
+            shutdown = self._shutdown_task = asyncio.create_task(
+                self._finish_close(socket, close_task, handlers))
             try:
-                await self._stop_handler_tasks()
+                await asyncio.shield(shutdown)
             finally:
-                if socket is not None:
-                    await socket.close()
+                if self._shutdown_task is shutdown and shutdown.done():
+                    self._shutdown_task = None
 
-    def _buffer_message(self, message, *, restore=False):
+    async def _queue_frame(self, message):
+        if not self._overflow_items and self._has_message_waiters():
+            self._buffer_message(message, size=0)
+            return
+        if len(self._overflow_items) >= self._max_pending_messages:
+            raise StreamBufferOverflowError('Pending stream message buffer is full')
+        # Once recv() has consumed a frame, an idle reader must finish
+        # queueing it even if the requesting task times out during sizing.
+        self._measuring_frame = True
+        try:
+            size = await _measure_message(message, self._max_pending_message_bytes)
+            self._buffer_message(message, size=size)
+        finally:
+            self._measuring_frame = False
+
+    def _buffer_message(self, message, *, restore=False, size=None):
         if not restore and len(self._overflow_items) >= self._max_pending_messages:
             raise StreamBufferOverflowError('Pending stream message buffer is full')
-        # The reader delivers the head to a waiting consumer before its next
-        # receive. Only measure messages that actually need to wait in memory.
-        immediate = not self._overflow_items and self._has_message_waiters()
-        size = 0 if immediate else _message_size(message)
+        if size is None:
+            size = sum(_message_size_chunks(message))
         if not restore and self._pending_message_bytes + size > self._max_pending_message_bytes:
             raise StreamBufferOverflowError('Pending stream message byte limit exceeded')
         if restore:
@@ -681,6 +831,10 @@ class StreamClient(EnumEnforcer):
 
     async def _reader_loop(self):
         self._reader_task = asyncio.current_task()
+        generation = self._connection_generation
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        reads = 0
         try:
             while True:
                 delivered = False
@@ -690,12 +844,15 @@ class StreamClient(EnumEnforcer):
                     self._deliver_message(self._pop_buffered_message())
                     delivered = True
 
-                if (self._response_waiters and self._dispatch_lock.locked()
-                        and (delivered or self._overflow_items)):
+                if (self._response_waiters and (
+                        (self._dispatch_lock.locked() and (delivered or self._overflow_items))
+                        or reads >= 16 or loop.time() - start >= 0.005)):
                     # A handler may need several turns to relabel a deep book.
                     # Share the loop while there is a dispatch in progress,
                     # including when recv() keeps returning immediately.
                     await asyncio.sleep(0)
+                    start = loop.time()
+                    reads = 0
 
                 if (not self._response_waiters
                         and not self._has_message_waiters()):
@@ -704,26 +861,41 @@ class StreamClient(EnumEnforcer):
                 # Read acknowledgements even when data is queued. A
                 # cancelled consumer may restore older data during recv.
                 try:
+                    reads += 1
                     msg = await self._receive()
+                    if generation != self._connection_generation:
+                        return
                 except UnparsableMessage as exc:
+                    if generation != self._connection_generation:
+                        return
                     # Preserve FIFO delivery without failing acknowledgement
                     # waiters. The next message consumer raises this marker.
                     # Do not share this suspended reader frame with the
                     # consumer via the exception traceback: code that clears
                     # traceback frames can otherwise close the live reader.
                     exc.__traceback__ = None
-                    self._buffer_message(exc)
+                    await self._queue_frame(exc)
                     continue
 
-                if 'response' in msg:
+                # Reserve capacity for the whole frame before resolving any
+                # futures. Pure acknowledgements remain valid at capacity.
+                if 'response' not in msg:
+                    await self._queue_frame(msg)
+                else:
+                    if 'data' in msg or 'notify' in msg:
+                        await self._queue_frame({k: v for k, v in msg.items() if k != 'response'})
+                    pending = self._response_waiters
+                    if len(msg['response']) > 1:
+                        pending = pending.copy()
+                    replies = []
                     for response in msg['response']:
                         response_msg = {'response': [response]}
                         response_request_id = int(response['requestid'])
-                        waiter = self._response_waiters.pop(
+                        waiter = pending.pop(
                                 response_request_id, None)
 
                         if waiter is not None and not waiter.done():
-                            waiter.set_result(response_msg)
+                            replies.append((waiter, response_msg))
                         elif response_request_id < self._request_id:
                             # This request was issued, but its waiter has
                             # already completed, timed out, or been cancelled.
@@ -738,84 +910,114 @@ class StreamClient(EnumEnforcer):
                         # future response IDs: the sole request waiter receives
                         # the response and raises UnexpectedResponse during
                         # validation.
-                        elif len(self._response_waiters) == 1:
-                            _, waiter = self._response_waiters.popitem()
+                        elif len(pending) == 1:
+                            _, waiter = pending.popitem()
                             if not waiter.done():
-                                waiter.set_result(response_msg)
+                                replies.append((waiter, response_msg))
                         else:
                             self._buffer_message(response_msg)
-                if 'response' not in msg:
-                    self._buffer_message(msg)
-                elif 'data' in msg or 'notify' in msg:
-                    self._buffer_message({key: value for key, value in msg.items()
-                                          if key != 'response'})
+                    self._response_waiters = pending
+                    for waiter, response_msg in replies:
+                        waiter.set_result(response_msg)
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
+            if generation != self._connection_generation:
+                return
             if isinstance(exc, ConnectionClosed):
                 self._connection_lost = True
                 failure = StreamClosedError('Stream connection lost')
                 failure.__cause__ = exc
-            else:
-                failure = exc
-            delivered = False
-            for waiter in self._response_waiters.values():
-                if not waiter.done():
-                    waiter.set_exception(failure)
-                    delivered = True
-            for waiter in self._message_waiters:
-                if not waiter.done():
-                    waiter.set_exception(failure)
-                    delivered = True
-            self._response_waiters.clear()
-            self._message_waiters.clear()
-            if isinstance(exc, ConnectionClosed):
-                await self._close_connection()
-            elif isinstance(exc, StreamBufferOverflowError):
+                await self._close_connection(failure)
+                return
+            if isinstance(exc, StreamBufferOverflowError):
+                self._overflow_error = str(exc)
                 self.logger.error('Closing stream: pending message buffer is full')
-                await self._close_connection()
-            elif not delivered:
+                await self._close_connection(exc)
+                return
+            if not self._fail_waiters(exc):
                 self.logger.exception('Stream reader failed without an active waiter')
         finally:
             if self._reader_task is asyncio.current_task():
                 self._reader_task = None
 
-    async def _send_request_and_await_response(
-            self, request, request_id, service, command, *,
-            acquire_send_lock=True):
-        # A request queued behind the send lock belongs to this connection,
-        # even if another login replaces the socket before the lock is free.
+    def _deadline(self):
+        if self._response_timeout is not None:
+            return asyncio.get_running_loop().time() + self._response_timeout
+
+    @asynccontextmanager
+    async def _command_lock(self, lock, stage):
+        deadline = self._deadline()
+        try:
+            async with asyncio.timeout_at(deadline):
+                await lock.acquire()
+        except TimeoutError as exc:
+            raise TimeoutError(f'Stream command timed out waiting for {stage}') from exc
+        try:
+            yield deadline
+        finally:
+            lock.release()
+
+    async def _exchange(self, requests, deadline, *, login=False):
         generation = self._connection_generation
         loop = asyncio.get_running_loop()
-        waiter = loop.create_future()
-        self._response_waiters[request_id] = waiter
-
+        waiters = {int(req['requestid']): loop.create_future() for req in requests}
+        self._response_waiters.update(waiters)
+        stage = 'send lock'
+        locked = False
         try:
-            if acquire_send_lock:
-                async with self._send_lock:
-                    if generation != self._connection_generation:
-                        raise StreamClosedError('Stream connection replaced')
-                    await self._send({'requests': [request]})
-            else:
+            async with asyncio.timeout_at(deadline):
+                await self._send_lock.acquire()
+                locked = True
                 if generation != self._connection_generation:
                     raise StreamClosedError('Stream connection replaced')
-                await self._send({'requests': [request]})
-            self._ensure_reader()
-            if self._response_timeout is None:
-                resp = await waiter
-            else:
-                resp = await asyncio.wait_for(
-                        waiter, timeout=self._response_timeout)
-        except BaseException:
-            self._response_waiters.pop(request_id, None)
-            if waiter.done() and not waiter.cancelled():
-                waiter.exception()
-            await self._stop_reader_if_idle()
+                if deadline is not None and loop.time() >= deadline:
+                    raise TimeoutError()
+                stage = 'socket send'
+                async with asyncio.timeout(self._send_timeout):
+                    await self._send({'requests': requests})
+                stage = 'acknowledgement'
+                if not login:
+                    self._send_lock.release()
+                    locked = False
+                self._ensure_reader()
+                if len(waiters) == 1:
+                    results = [await next(iter(waiters.values()))]
+                else:
+                    results = await asyncio.gather(*waiters.values())
+                if generation != self._connection_generation:
+                    self._raise_overflow()
+                    raise StreamClosedError('Stream connection replaced')
+                if deadline is not None and loop.time() >= deadline:
+                    raise TimeoutError()
+                for req, result in zip(requests, results):
+                    self._validate_response(result, int(req['requestid']),
+                                            req['service'], req['command'])
+                return results
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if stage == 'socket send' and generation == self._connection_generation:
+                # An interrupted write can have partially reached the peer.
+                self._connection_lost = True
+                await self._close_connection()
+            if isinstance(exc, TimeoutError):
+                raise TimeoutError(f'Stream command timed out during {stage}') from exc
             raise
-        else:
-            self._response_waiters.pop(request_id, None)
+        finally:
+            if locked:
+                self._send_lock.release()
+            for request_id, waiter in waiters.items():
+                self._response_waiters.pop(request_id, None)
+                if not waiter.done():
+                    waiter.cancel()
+                elif not waiter.cancelled():
+                    waiter.exception()
+            await self._stop_reader_if_idle()
 
-        self._validate_response(resp, request_id, service, command)
+    async def _send_request_and_await_response(
+            self, request, request_id, service, command, *, deadline=None):
+        if deadline is None:
+            deadline = self._deadline()
+        await self._exchange([request], deadline, login=command == 'LOGIN')
 
     async def send_requests(self, requests):
         '''Send raw service requests in one message and await all responses.
@@ -823,7 +1025,7 @@ class StreamClient(EnumEnforcer):
         Each item is a mapping with service, command and parameters keys.
         These low-level requests do not update the subscription registry.
         '''
-        generation = self._connection_generation
+        deadline = self._deadline()
         requests = list(requests)
         if not requests:
             raise ValueError('requests must not be empty')
@@ -833,55 +1035,26 @@ class StreamClient(EnumEnforcer):
                     or not isinstance(item.get('command'), str)
                     or not isinstance(item.get('parameters'), dict)):
                 raise ValueError('each request needs service, command and parameters')
-        loop = asyncio.get_running_loop()
-        pending = []
-        for item in requests:
-            request, request_id = self._make_request(
-                service=item['service'], command=item['command'],
-                parameters=item['parameters'])
-            waiter = loop.create_future()
-            self._response_waiters[request_id] = waiter
-            pending.append((request, request_id, waiter))
-        try:
-            async with self._send_lock:
-                if generation != self._connection_generation:
-                    raise StreamClosedError('Stream connection replaced')
-                await self._send({'requests': [item[0] for item in pending]})
-            self._ensure_reader()
-            waiting = asyncio.gather(*(item[2] for item in pending),
-                                     return_exceptions=True)
-            if self._response_timeout is None:
-                results = await waiting
-            else:
-                results = await asyncio.wait_for(waiting, self._response_timeout)
-            for (request, request_id, _), result in zip(pending, results):
-                if isinstance(result, BaseException):
-                    raise result
-                self._validate_response(result, request_id, request['service'],
-                                        request['command'])
-            return results
-        finally:
-            for _, request_id, waiter in pending:
-                self._response_waiters.pop(request_id, None)
-                if not waiter.done():
-                    waiter.cancel()
-                elif not waiter.cancelled():
-                    waiter.exception()
-            await self._stop_reader_if_idle()
+        batch = [self._make_request(service=item['service'], command=item['command'],
+                                    parameters=item['parameters'])[0]
+                 for item in requests]
+        return await self._exchange(batch, deadline)
 
     async def _service_op(self, symbols, service, command, field_type=None,
                           *, fields=None):
         generation = self._connection_generation
-        async with self._subscription_locks[service]:
+        async with self._command_lock(
+                self._subscription_locks[service], 'service lock') as deadline:
             if generation != self._connection_generation:
                 raise StreamClosedError('Stream connection replaced')
             await self._service_chunks_locked(
-                symbols, service, command, field_type, fields=fields)
+                symbols, service, command, field_type, fields=fields, deadline=deadline)
 
     async def _service_chunks_locked(self, symbols, service, command, field_type,
-                                     *, fields=None, converted=False, record=True):
+                                     *, fields=None, converted=False, record=True, deadline=None):
         generation = self._connection_generation
         if self._socket is None:
+            self._raise_overflow()
             if self._connection_lost:
                 raise StreamClosedError('Stream connection lost')
             raise ValueError('Socket not open. Did you forget to call login()?')
@@ -906,10 +1079,10 @@ class StreamClient(EnumEnforcer):
             chunk_command = 'ADD' if command == 'SUBS' and offset else command
             await self._service_op_locked(
                 chunk, service, chunk_command, field_type, fields=fields,
-                converted=converted, record=record)
+                converted=converted, record=record, deadline=deadline)
 
     async def _service_op_locked(self, symbols, service, command, field_type=None,
-                                 *, fields=None, converted=False, record=True):
+                                 *, fields=None, converted=False, record=True, deadline=None):
         if isinstance(symbols, str):
             symbols = [symbols]
         else:
@@ -954,7 +1127,7 @@ class StreamClient(EnumEnforcer):
             parameters=parameters)
 
         await self._send_request_and_await_response(
-                request, request_id, service, command)
+                request, request_id, service, command, deadline=deadline)
         if record:
             if command in ('SUBS', 'ADD'):
                 if command == 'SUBS' or service not in self._subscriptions:
@@ -988,7 +1161,8 @@ class StreamClient(EnumEnforcer):
         '''
         generation = self._connection_generation
         for service in list(self._subscriptions):
-            async with self._subscription_locks[service]:
+            async with self._command_lock(
+                    self._subscription_locks[service], 'service lock') as deadline:
                 if generation != self._connection_generation:
                     raise StreamClosedError('Stream connection replaced')
                 entries = self._subscriptions.get(service, {})
@@ -1002,7 +1176,7 @@ class StreamClient(EnumEnforcer):
                         raise StreamClosedError('Stream connection replaced')
                     await self._service_chunks_locked(
                         symbols, service, 'SUBS' if index == 0 else 'ADD',
-                        field_type, fields=fields, converted=True, record=False)
+                        field_type, fields=fields, converted=True, record=False, deadline=deadline)
 
     async def view(self, service, symbols, *, fields):
         '''Change fields for symbols on a level-one service.'''
@@ -1030,9 +1204,35 @@ class StreamClient(EnumEnforcer):
             fields.append(required_field)
         return fields
 
+    def pending_handler_counts(self):
+        """Return active and queued handler counts by wire service name."""
+        counts = defaultdict(int)
+        for service, _ in self._handler_capacity.values():
+            counts[service] += 1
+        for service, queue in self._dispatch_queues.items():
+            for _, state, _, _ in queue:
+                counts[service] += len(state.handlers) - state.next_handler
+        return dict(counts)
+
+    @property
+    def dropped_diagnostics(self):
+        """Number of offloaded log records or error callbacks discarded."""
+        return self._diagnostics.dropped
+
+    async def flush_diagnostics(self):
+        """Wait for queued stream logs and error callbacks to finish."""
+        worker = self._diagnostics.worker
+        if worker is not None and not worker.done():
+            await asyncio.shield(worker)
+
+    def _release_handler_capacity(self, task):
+        capacity = self._handler_capacity.pop(task, None)
+        if capacity is not None:
+            capacity[1].release()
+
     def _handler_task_done(self, task):
         self._handler_tasks.discard(task)
-        self._handler_slots.release()
+        self._release_handler_capacity(task)
         if task.cancelled():
             return
         exception = task.exception()
@@ -1041,9 +1241,11 @@ class StreamClient(EnumEnforcer):
                     'Asynchronous stream handler failed', exception)
 
     def _schedule_handler(self, service, result):
-        if service not in self._sequential_handler_services:
+        sequential = service in self._sequential_handler_services
+        if not sequential and self._handler_timeout is None:
             return asyncio.ensure_future(result)
-        lock = self._service_handler_locks.setdefault(service, asyncio.Lock())
+        lock = (self._service_handler_locks.setdefault(service, asyncio.Lock())
+                if sequential else None)
         started = False
         disposed = False
 
@@ -1061,9 +1263,14 @@ class StreamClient(EnumEnforcer):
         async def run_in_order():
             nonlocal started
             try:
-                async with lock:
-                    started = True
-                    await result
+                async with asyncio.timeout(self._handler_timeout):
+                    if lock is None:
+                        started = True
+                        await result
+                    else:
+                        async with lock:
+                            started = True
+                            await result
             finally:
                 dispose_unstarted()
 
@@ -1080,22 +1287,90 @@ class StreamClient(EnumEnforcer):
                 exc_info=(type(exception), exception,
                           exception.__traceback__))
         if self._on_handler_error is not None:
-            try:
-                result = self._on_handler_error(exception)
-                if inspect.isawaitable(result):
-                    close = getattr(result, 'close', None)
-                    if close is not None:
-                        close()
-                    raise TypeError('on_handler_error must be synchronous')
-            except Exception:
-                self.logger.exception('Stream handler error callback failed')
+            if self._offload_sync_handlers:
+                self._diagnostics.submit(self._report_error, exception)
+            else:
+                self._report_error(exception)
+
+    def _report_error(self, exception):
+        try:
+            result = self._on_handler_error(exception)
+            if inspect.isawaitable(result):
+                close = getattr(result, 'close', None)
+                if close is not None:
+                    close()
+                raise TypeError('on_handler_error must be synchronous')
+        except Exception:
+            get_logger().exception('Stream handler error callback failed')
+
+    @staticmethod
+    async def _run_offloaded(handler, message):
+        result = await asyncio.to_thread(handler, message)
+        if inspect.isawaitable(result):
+            await result
+
+    async def _drain_service(self, service, queue, generation):
+        try:
+            while queue and generation == self._connection_generation:
+                message, state, label, size = queue[0]
+                await self._dispatch_handlers(service, message, dispatch_state=state,
+                                              label_message=label, defer=False)
+                if generation != self._connection_generation:
+                    return
+                queue.popleft()
+                self._deferred_count -= 1
+                self._deferred_bytes -= size
+        finally:
+            if self._dispatch_queues.get(service) is queue:
+                self._deferred_count -= len(queue)
+                self._deferred_bytes -= sum(entry[3] for entry in queue)
+                del self._dispatch_queues[service]
+
+    async def _defer_dispatch(self, service, message, state, label):
+        # One FIFO worker per saturated service. Keep its backlog bounded
+        # independently of the socket's acknowledgement buffer.
+        generation = self._connection_generation
+        size = await _measure_message(message, self._max_pending_message_bytes)
+        if generation != self._connection_generation:
+            raise StreamClosedError('Stream connection replaced')
+        if (self._deferred_count >= self._max_pending_messages or
+                self._deferred_bytes + size > self._max_pending_message_bytes):
+            raise StreamBufferOverflowError('Pending handler queue is full')
+        snapshot = _PendingMessage({})
+        snapshot.handlers = state.handlers
+        snapshot.next_handler = state.next_handler
+        start = service not in self._dispatch_queues
+        queue = self._dispatch_queues.setdefault(service, deque())
+        queue.append((message, snapshot, label, size))
+        self._deferred_count += 1
+        self._deferred_bytes += size
+        if start:
+            task = asyncio.create_task(self._drain_service(
+                service, queue, self._connection_generation))
+            self._dispatch_workers.add(task)
+            task.add_done_callback(self._dispatch_worker_done)
+
+    def _dispatch_worker_done(self, task):
+        self._dispatch_workers.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            self._log_handler_exception('Deferred stream dispatch failed', task.exception())
 
     async def _dispatch_handlers(self, service, message, *, dispatch_state,
-                                 label_message=False):
+                                 label_message=False, defer=True):
         generation = self._connection_generation
         if dispatch_state.handlers is None:
             dispatch_state.handlers = tuple(self._handlers.get(service, ()))
         handlers = dispatch_state.handlers
+        slots = self._handler_slots
+        if service in self._handler_limits:
+            if service not in self._service_slots:
+                self._service_slots[service] = asyncio.Semaphore(self._handler_limits[service])
+            slots = self._service_slots[service]
+        if (defer and handlers and (service in self._dispatch_queues or
+                (slots.locked() and (service in self._sequential_handler_services
+                                     or service in self._handler_limits)))):
+            await self._defer_dispatch(service, message, dispatch_state, label_message)
+            return
         owns_message = False
         if label_message and handlers:
             try:
@@ -1123,9 +1398,9 @@ class StreamClient(EnumEnforcer):
         for index in range(dispatch_state.next_handler, len(handlers)):
             handler = handlers[index]
             # Apply backpressure before invoking a handler or creating a task.
-            await self._handler_slots.acquire()
+            await slots.acquire()
             if generation != self._connection_generation:
-                self._handler_slots.release()
+                slots.release()
                 raise StreamClosedError('Stream connection replaced')
             release_slot = True
             try:
@@ -1141,10 +1416,14 @@ class StreamClient(EnumEnforcer):
                     handler_message['content'] = [row.copy() for row in message['content']]
                 else:
                     handler_message = _copy_message(message)
-                result = handler(handler_message)
+                if self._offload_sync_handlers and not inspect.iscoroutinefunction(handler._func):
+                    result = self._run_offloaded(handler, handler_message)
+                else:
+                    result = handler(handler_message)
                 if inspect.isawaitable(result):
                     task = self._schedule_handler(service, result)
                     self._handler_tasks.add(task)
+                    self._handler_capacity[task] = (service, slots)
                     task.add_done_callback(self._handler_task_done)
                     release_slot = False
             except Exception as exception:
@@ -1153,7 +1432,7 @@ class StreamClient(EnumEnforcer):
             finally:
                 dispatch_state.next_handler += 1
                 if release_slot:
-                    self._handler_slots.release()
+                    slots.release()
 
     async def handle_message(self):
         # Serialize delivery and dispatch so a cancelled consumer can restore
@@ -1162,7 +1441,13 @@ class StreamClient(EnumEnforcer):
         async with self._dispatch_lock:
             if generation != self._connection_generation:
                 raise StreamClosedError('Stream connection replaced')
-            await self._handle_message()
+            try:
+                await self._handle_message()
+            except StreamBufferOverflowError as exc:
+                if generation == self._connection_generation and self._socket is not None:
+                    self._overflow_error = str(exc)
+                    await self._close_connection(exc)
+                raise
 
     async def _wait_for_message(self, generation):
         loop = asyncio.get_running_loop()
@@ -1198,13 +1483,25 @@ class StreamClient(EnumEnforcer):
         # A reader may still be finishing handler cancellation after it has
         # closed the socket. Do not queue a waiter that it can no longer serve.
         if self._socket is None:
+            self._raise_overflow()
             if self._connection_lost:
                 raise StreamClosedError('Stream connection lost')
             raise ValueError('Socket not open. Did you forget to call login()?')
         generation = self._connection_generation
         if self._overflow_items:
+            loop = asyncio.get_running_loop()
+            if self._drain_count and (self._drain_count >= 16
+                                      or loop.time() - self._drain_started >= 0.005):
+                await asyncio.sleep(0)
+                if generation != self._connection_generation:
+                    raise StreamClosedError('Stream connection replaced')
+                self._drain_count = 0
+            if not self._drain_count:
+                self._drain_started = loop.time()
+            self._drain_count += 1
             msg = self._pop_buffered_message()
         else:
+            self._drain_count = 0
             msg = await self._wait_for_message(generation)
 
         if isinstance(msg, UnparsableMessage):
@@ -1304,10 +1601,11 @@ class StreamClient(EnumEnforcer):
             self._dispatch_lock = asyncio.Lock()
             self._inline_reads = 0
             self._service_handler_locks.clear()
+            self._service_slots.clear()
             self._subscription_locks.clear()
         self._event_loop = loop
 
-        async with self._login_lock:
+        async with self._command_lock(self._login_lock, 'login lock'):
             await self._login(websocket_connect_args)
 
     async def _login(self, websocket_connect_args):
@@ -1349,12 +1647,8 @@ class StreamClient(EnumEnforcer):
             request, request_id = self._make_request(
                 service='ADMIN', command='LOGIN',
                 parameters=request_parameters)
-            async with self._send_lock:
-                if generation != self._connection_generation:
-                    raise StreamClosedError('Stream connection replaced')
-                await self._send_request_and_await_response(
-                        request, request_id, 'ADMIN', 'LOGIN',
-                        acquire_send_lock=False)
+            await self._send_request_and_await_response(
+                    request, request_id, 'ADMIN', 'LOGIN')
         except BaseException:
             try:
                 if generation == self._connection_generation:

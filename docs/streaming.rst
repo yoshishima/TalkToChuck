@@ -18,35 +18,30 @@ run this outside regular trading hours you may not see anything):
 
 .. code-block:: python
 
-  from schwab.auth import easy_client
-  from schwab.client import Client
+  from schwab.auth import client_from_token_file
   from schwab.streaming import StreamClient
 
   import asyncio
   import json
 
-  # Assumes you've already created a token. See the authentication page for more
-  # information.
-  client = easy_client(
-          api_key='YOUR_API_KEY',
-          app_secret='YOUR_APP_SECRET',
-          callback_url='https://127.0.0.1',
-          token_path='/path/to/token.json')
-  stream_client = StreamClient(client)
+  async def print_message(message):
+      await asyncio.to_thread(lambda: print(json.dumps(message, indent=4)))
 
   async def read_stream():
-      await stream_client.login()
- 
-      def print_message(message):
-        print(json.dumps(message, indent=4))
-
-      # Always add handlers before subscribing because many streams start sending 
-      # data immediately after success, and messages with no handlers are dropped.
-      stream_client.add_nasdaq_book_handler(print_message)
-      await stream_client.nasdaq_book_subs(['GOOG'])
-
-      while True:
-          await stream_client.handle_message()
+      # Load an existing token without blocking the event loop.
+      client = await asyncio.to_thread(
+          client_from_token_file, '/path/to/token.json',
+          'YOUR_API_KEY', 'YOUR_APP_SECRET', asyncio=True)
+      async with client:
+          stream = StreamClient(client, sequential_handler_services={'NASDAQ_BOOK'})
+          stream.add_nasdaq_book_handler(print_message)
+          await stream.login()
+          try:
+              await stream.nasdaq_book_subs(['GOOG'])
+              while True:
+                  await stream.handle_message()
+          finally:
+              await stream.logout()
 
   asyncio.run(read_stream())
 
@@ -79,13 +74,21 @@ this happens successfully, all stream operations can be performed. Attemping to
 perform operations that require login before this function is called raises an
 exception.
 
-Login retrieves user preferences through the supplied HTTP client. An async HTTP
-client avoids blocking the event loop. For a synchronous client, login runs that
-lookup on the event-loop thread by default and emits a warning. Applications
-whose synchronous client, session and token callbacks are safe to call from a
-worker thread may instead use
-``StreamClient(client, offload_sync_preferences=True)``. Canceling login does not
-stop a synchronous request that is already running in that worker thread.
+Login retrieves user preferences through the supplied HTTP client. Prefer an
+async HTTP client. The synchronous Schwab client now performs this lookup in a
+worker thread by default. Its token callbacks must be thread-safe. Set
+``offload_sync_preferences=False`` for thread-affine callbacks, accepting that
+the lookup blocks the event loop, or ``True`` to offload a custom synchronous
+client. Cancellation cannot stop an already running worker thread.
+
+The default ``response_timeout=30`` bounds the stream command, including time
+waiting for service and send locks, writing the request and receiving the
+reply. Chunks of a subscription share a deadline. Replay starts a fresh budget
+per service. Login uses separate budgets for the login lock, HTTP preferences,
+WebSocket connection and LOGIN command. ``send_timeout`` optionally sets a
+shorter timeout for the write alone. An interrupted write retires the socket.
+A timed-out acknowledgement leaves the server's state uncertain. A quiet
+``handle_message()`` has no automatic idle deadline.
 
 .. automethod:: schwab.streaming.StreamClient.login
 
@@ -213,59 +216,54 @@ Applications that treat handler messages as read-only may pass
 avoid per-handler copies. Mutating a shared message can affect other handlers
 and a dispatch resumed after cancellation. The default preserves isolation.
 
-Asynchronous handlers run in background tasks. By default, a ``StreamClient``
-allows at most 100 pending handler tasks across all services. Set the positive
-integer ``max_pending_handler_tasks`` constructor argument to adjust this limit.
-Exceptions from synchronous and asynchronous handlers are logged at ERROR and
-do not propagate from ``handle_message()``. Pass a synchronous
-``on_handler_error(exception)`` callback to ``StreamClient`` to notify your
-application. The callback runs on the event-loop thread; its own exceptions are
-logged. It should return promptly and schedule any asynchronous work itself.
-When all slots are occupied, ``handle_message()`` waits for a handler to finish
-before invoking the next handler. Keep one message-consumption loop so this
-backpressure also limits how quickly your application reads from the socket.
-Slow handlers can still delay updates; handlers should finish promptly and use
-timeouts for external I/O.
+Asynchronous handlers run in background tasks. The shared pool allows
+``max_pending_handler_tasks=100`` by default. Account and administrative
+services have dedicated capacity outside that pool. The default
+``handler_limits={'ACCT_ACTIVITY': 8, 'ADMIN': 2}`` reserves those slots.
+Pass a different mapping of wire service names to positive integers to
+replace the defaults, or an empty mapping to share all slots. The
+``pending_handler_counts()`` method reports pending work by service.
 
-Large ordinary market-data entries yield periodically during relabeling, and
-dispatch yields between groups of top-level entries. JSON decoding, individual
-large values, and specialized book relabeling still run synchronously.
-Market-data DEBUG records contain a count rather than the full payload by default.
-Set ``log_stream_payloads=True`` to include redacted payloads for diagnostics;
-rendering those records can be expensive.
-Account-activity content is omitted from diagnostic logs because it can contain
-account numbers and embedded order details.
+Use ``sequential_handler_services={'ACCT_ACTIVITY'}`` to run coroutine
+handlers for a service in dispatch order. Handlers that start their own
+tasks before returning can perform work before acquiring the service lock.
+When a sequential or dedicated service fills its slots, its remaining events
+wait in a FIFO queue so other services can continue. Across these queues the
+count and byte limits are the same as for the incoming message buffer, with
+a separate budget. Overflow closes the stream. Shared, nonsequential services
+apply backpressure directly to the consumer. Keep one consumption loop.
 
-If a capacity wait is canceled, the next ``handle_message()`` call resumes the
-message at its next uncalled handler. Handlers already invoked are not repeated.
-Restored messages are dispatched before newer queued messages, including while
-a subscription is waiting for its acknowledgement. Concurrent calls to
-``handle_message()`` serialize message delivery and handler dispatch to preserve
-this order. Asynchronous handler completion order remains independent.
+Handlers should finish promptly. Optional ``handler_timeout`` limits each
+awaitable in seconds, including time waiting for a sequential lock.
+The default is ``None``. Synchronous handlers and the synchronous
+``on_handler_error(exception)`` callback run on the event loop unless
+``offload_sync_handlers=True``. Only enable offloading for thread-safe
+callbacks. Cancellation cannot stop a running thread. Give blocking I/O its
+own timeout. Handler exceptions are logged and reported through the callback.
 
-To process asynchronous handlers for a service sequentially, pass for example
-``sequential_handler_services={'ACCT_ACTIVITY'}`` to ``StreamClient``. Tasks
-for that service acquire a shared lock in dispatch order; other services remain
-independent. The pending-task limit still applies, so slow handlers impose
-backpressure. Synchronous handlers must themselves complete promptly.
-Use coroutine functions for sequential handlers: a handler that starts a task
-itself before returning it can perform side effects before the lock is acquired.
+The reader yields periodically during bursts and when estimating the size of
+large queued messages. JSON decoding and individual copies can still take
+time. The stream client sends log output to a worker thread by default.
+Set ``offload_logging=False`` for synchronous delivery. Offloaded logs and
+offloaded error callbacks share a queue of 64 pending items. Under sustained
+overload the oldest item is discarded. Inspect ``dropped_diagnostics`` and
+use ``await stream.flush_diagnostics()`` to finish delivery before removing
+a log sink. Market-data DEBUG records include a count by default. Use
+``log_stream_payloads=True`` for redacted payloads. Diagnostic logs omit
+account-activity content.
 
-Logout or reconnect causes pending message consumers and subscription requests
-from the previous connection to raise ``schwab.streaming.StreamClosedError``,
-a subclass of ``ConnectionError``. This includes consumers waiting for dispatch
-capacity or behind another consumer, and requests waiting for a send or service
-lock. Concurrent calls to ``login()`` are serialized; each successful login
-replaces the previous connection. Explicitly canceling a consumer task still
-raises ``asyncio.CancelledError``.
-Unexpected WebSocket closure also raises ``StreamClosedError``; its cause holds
-the underlying WebSocket exception. After closure, log in again before use.
+After a cancelled capacity wait, the next ``handle_message()`` resumes at
+the next uncalled handler. Restored messages precede newer queued messages.
+Concurrent consumers serialize delivery. Logout, reconnect and unexpected
+closure interrupt pending consumers and commands with
+``schwab.streaming.StreamClosedError``. An explicit consumer cancellation
+still raises ``asyncio.CancelledError``. Log in again after closure.
 
-Logout and reconnect cancel pending handler tasks from the previous connection.
-Handlers should release their resources when canceled and propagate
-``asyncio.CancelledError``. A handler may itself call ``logout()``; that handler
-is allowed to finish. Each handler runs independently, so completion order is
-not guaranteed for asynchronous handlers.
+Logout and reconnect cancel pending handlers and begin closing the socket
+immediately. Cleanup has a separate ``shutdown_timeout`` of 5 seconds by
+default. Handlers should release resources and propagate cancellation.
+A handler that initiates logout is allowed to finish. Asynchronous handlers
+can finish in any order unless their service uses sequential dispatch.
 
 
 Handler registrations survive ``logout()`` and ``login()``. Adding the same
@@ -729,8 +727,8 @@ count limit and the byte limit must be positive integers.
 ``max_pending_message_bytes`` defaults to 32 MiB and limits the estimated size
 of queued decoded objects, including keys and values. Parse errors are charged
 for their raw payload. Custom decoder objects contribute their shallow size.
-Handler-task backpressure is separate from
-this buffer. Acknowledgements can still be read when the buffer is exactly full.
+Pure acknowledgements are accepted when the queue is exactly full. A mixed
+frame must fit its data and notifications before any reply succeeds.
 If another message would exceed the limit, pending callers receive
 ``StreamBufferOverflowError`` (a ``StreamClosedError``), the connection closes,
 and buffered messages are discarded. Reconnect, resubscribe, and reconcile

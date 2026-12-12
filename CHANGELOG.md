@@ -3,6 +3,20 @@
 Notable changes to this fork are summarized below. For the complete history,
 see the repository's commits and tags.
 
+## Unreleased
+
+- Snapshot queued orders, support withdrawal before transmission and preserve
+  in-flight results. Pace HTTPX2 mutations after authentication. Drain order
+  workers before closing sessions and support client context managers.
+- Share failed token refreshes among waiting requests, reject async writer
+  re-entry, and add optional refresh cooldown and storage timeouts.
+- Bound streaming commands and cleanup, reject mixed-frame overflow before
+  acknowledging requests, and yield during receive and dispatch bursts.
+- Reserve handler capacity for account and admin events. Stream diagnostics
+  and synchronous client preference lookups now run off the loop by default.
+- Validate browser callback timeouts, bypass proxies on loopback probes and
+  close sessions in command-line tools and the streaming example.
+
 ## 1.7.11 — 2026-12-10
 
 - Log stream notifications other than heartbeats at WARNING when they are

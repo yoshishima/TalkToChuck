@@ -346,6 +346,7 @@ class StreamLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.client.add_chart_equity_handler(last)
         with self.assertLogs('schwab.streaming', level='ERROR'):
             await asyncio.wait_for(self.client.handle_message(), 1)
+            await self.client.flush_diagnostics()
         last.assert_called_once()
         self.assertFalse(self.client._handler_tasks)
 

@@ -88,6 +88,7 @@ class StreamIsolationTest(unittest.IsolatedAsyncioTestCase):
             'notify': [{}, {'service': 'ACCT_ACTIVITY', 'content': []}]})
         with self.assertLogs('schwab.streaming', level='WARNING'):
             await client.handle_message()
+            await client.flush_diagnostics()
         self.assertEqual(2, handler.call_count)
 
     async def test_buffer_limit_fails_request_and_closes_connection(self):
@@ -97,6 +98,7 @@ class StreamIsolationTest(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs('schwab.streaming', level='ERROR'):
             with self.assertRaises(StreamBufferOverflowError):
                 await client.level_one_equity_subs(['SPY'])
+            await client.flush_diagnostics()
         self.assertIsNone(client._socket)
         self.assertLessEqual(len(client._overflow_items), 3)
         socket.close.assert_awaited_once()
@@ -106,6 +108,7 @@ class StreamIsolationTest(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs('schwab.streaming', level='ERROR'):
             with self.assertRaises(StreamBufferOverflowError):
                 await client.level_one_equity_subs(['SPY'])
+            await client.flush_diagnostics()
 
     async def test_ack_at_capacity_is_still_read(self):
         client, _ = self.make_client([json.dumps({'data': []})] * 3, max_pending_messages=3)

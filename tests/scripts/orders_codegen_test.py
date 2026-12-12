@@ -11,6 +11,20 @@ from schwab.scripts.orders_codegen import latest_order_main, _latest_order
 
 
 class LatestOrderSelectionTest(unittest.TestCase):
+    def test_http_session_closes_after_history_failure(self):
+        from schwab.client import Client
+        session = MagicMock()
+        session.get.side_effect = RuntimeError('lookup failed')
+        session.close.side_effect = OSError('close failed')
+        client = Client('dummy', session)
+        with patch('schwab.scripts.orders_codegen.client_from_token_file',
+                   return_value=client):
+            with self.assertRaisesRegex(RuntimeError, 'lookup failed') as failure:
+                latest_order_main(['--token_file', 'unused', '--api_key', 'key',
+                                   '--app_secret', 'secret'])
+        session.close.assert_called_once_with()
+        self.assertIn('cleanup', failure.exception.__notes__[0])
+
     def test_warns_when_the_requested_result_limit_is_reached(self):
         orders = [{'orderId': n, 'enteredTime': '2025-01-01T12:00:00Z'}
                   for n in range(3000)]

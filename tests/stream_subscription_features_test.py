@@ -164,6 +164,7 @@ class StreamLoggingTests(unittest.IsolatedAsyncioTestCase):
         client._socket.recv.return_value = json.dumps(frame)
         with self.assertLogs('schwab.streaming', level='DEBUG') as logs:
             self.assertEqual(await client._receive(), frame)
+            await client.flush_diagnostics()
         message = '\n'.join(logs.output)
         self.assertIn('account activity omitted', message)
         self.assertIn('XYZ', message)
@@ -178,6 +179,7 @@ class StreamLoggingTests(unittest.IsolatedAsyncioTestCase):
         client._socket.recv.return_value = json.dumps({'data': [{'service': 'TEST', 'secret': 'private'}]})
         with patch('schwab.streaming.redact_json') as redact, self.assertLogs('schwab.streaming', level='DEBUG') as logs:
             await client._receive()
+            await client.flush_diagnostics()
         redact.assert_not_called()
         self.assertIn('1 data entries', logs.output[0])
         self.assertNotIn('private', logs.output[0])

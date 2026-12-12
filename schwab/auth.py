@@ -4,6 +4,7 @@ from authlib.integrations.base_client.errors import OAuthError
 import collections
 import asyncio as asyncio_module
 import contextlib
+import contextvars
 import httpx2 as httpx
 import inspect
 import json
@@ -144,6 +145,7 @@ class TokenMetadata:
         # appropriate write function.
         self.unwrapped_token_write_func = unwrapped_token_write_func
         self.offload_sync_token_writer = False
+        self.token_writer_timeout = 30.0
 
         # The current token. Updated whenever the wrapped token update function 
         # is called.
@@ -226,7 +228,8 @@ class TokenMetadata:
                 else:
                     result = writer(payload, *args, **kwargs)
                 if inspect.isawaitable(result):
-                    await result
+                    async with asyncio_module.timeout(self.token_writer_timeout):
+                        await result
 
         async def update_token(token, *args, **kwargs):
             # A canceled refresh must not leave an older file write racing a
@@ -295,14 +298,20 @@ def _client_from_token_metadata(api_key, app_secret, metadata, asyncio,
         enforce_enums=enforce_enums)
 
 
+class RefreshCooldownError(RuntimeError):
+    """A transient refresh failed and another attempt isn't due yet."""
+
+
 def _install_refresh_fallback(session, *, asynchronous):
     '''Use an unchanged, sufficiently valid token after eligible failures.'''
     session._schwab_refresh_fallback = {
         'transient': True, 'allow_oauth_errors': False, 'min_valid_seconds': 30.0}
     ensure = session.ensure_active_token
-    # Each eligible failure publishes a distinct marker. Only callers that
-    # entered before it was published may share it. Keep no exception traceback.
-    last_failure = None
+    # Only callers already waiting share an attempt's failure. Rotating the
+    # list drops the session's reference to the exception and traceback.
+    failures = []
+    cooldown_token = None
+    retry_at = 0.0
 
     def eligible(kind, old_token):
         policy = session._schwab_refresh_fallback
@@ -316,13 +325,22 @@ def _install_refresh_fallback(session, *, asynchronous):
 
     @contextlib.contextmanager
     def attempt(seen, old_token):
-        nonlocal last_failure
-        if last_failure is not None and last_failure is not seen:
-            kind, failed_token = last_failure
-            if failed_token is old_token and eligible(kind, old_token):
+        nonlocal failures, cooldown_token, retry_at
+        if seen:
+            failed_token, kind, error = seen[0]
+            if failed_token is old_token and session.token is old_token:
+                if kind is None or not eligible(kind, old_token):
+                    raise error
                 yield False
                 return
-        last_failure = None
+        if (cooldown_token is not None and session.token is cooldown_token
+                and session._schwab_refresh_fallback.get('retry_cooldown')
+                and time.monotonic() < retry_at):
+            if not eligible('transient', cooldown_token):
+                raise RefreshCooldownError('Token refresh cooldown is active')
+            yield False
+            return
+        cooldown_token = None
         try:
             yield True
         except Exception as exc:
@@ -333,25 +351,43 @@ def _install_refresh_fallback(session, *, asynchronous):
                     (exc.response.status_code == 429 or 500 <= exc.response.status_code < 600)):
                 kind = 'transient'
             else:
+                kind = None
+            failures.append((old_token, kind, exc))
+            failures = []
+            cooldown = session._schwab_refresh_fallback.get('retry_cooldown')
+            if kind == 'transient' and cooldown and session.token is old_token:
+                cooldown_token = old_token
+                retry_at = time.monotonic() + cooldown
+            if kind is None or not eligible(kind, old_token):
                 raise
-            if not eligible(kind, old_token):
-                raise
-            last_failure = (kind, old_token)
             get_logger().warning('Token refresh failed; using the unexpired access token')
 
     if asynchronous:
         lock = asyncio_module.Lock()
+        # The writer runs in a shielded child task which inherits this context.
+        refreshing = contextvars.ContextVar('schwab_refresh', default=None)
+        active = None
+
         async def wrapped(token=None):
-            seen, old_token = last_failure, session.token
+            nonlocal active
+            if active is not None and refreshing.get() is active:
+                raise RuntimeError('Token writers cannot call their own authenticated client')
+            seen, old_token = failures, session.token
             async with lock:
-                with attempt(seen, old_token) as refresh:
-                    if refresh:
-                        return await ensure(session.token)
+                active = object()
+                marker = refreshing.set(active)
+                try:
+                    with attempt(seen, old_token) as refresh:
+                        if refresh:
+                            return await ensure(session.token)
+                finally:
+                    refreshing.reset(marker)
+                    active = None
     else:
         # A synchronous token writer may re-enter the client.
         lock = threading.RLock()
         def wrapped(token=None):
-            seen, old_token = last_failure, session.token
+            seen, old_token = failures, session.token
             with lock:
                 with attempt(seen, old_token) as refresh:
                     if refresh:
@@ -497,7 +533,7 @@ def _wait_for_callback_server(server, callback_port, readiness_token):
             response = httpx.get(
                     'https://127.0.0.1:{}/schwab-py-internal/status'.format(
                         callback_port),
-                    verify=False,
+                    verify=False, trust_env=False,
                     timeout=min(_CALLBACK_SERVER_PROBE_TIMEOUT, remaining))
         except (httpx.ConnectError, httpx.TimeoutException):
             time.sleep(_CALLBACK_SERVER_POLL_INTERVAL)
@@ -595,8 +631,9 @@ def client_from_login_flow(api_key, app_secret, callback_url, token_path,
 
     if callback_timeout is None:
         callback_timeout = 0
-    if callback_timeout < 0:
-        raise ValueError('callback_timeout must be positive')
+    if (type(callback_timeout) not in (float, int)
+            or not math.isfinite(callback_timeout) or callback_timeout < 0):
+        raise ValueError('callback_timeout must be positive and finite, zero or None')
 
     # Start the server
     parsed = urllib.parse.urlsplit(callback_url)
@@ -881,7 +918,8 @@ def client_from_access_functions(
         token_read_func: Callable[[], dict[str, Any]],
         token_write_func: Callable[..., Any], asyncio: bool = False,
         enforce_enums: bool = True, *,
-        offload_sync_token_writer: bool = False) -> Client | AsyncClient:
+        offload_sync_token_writer: bool = False,
+        token_writer_timeout: float | None = 30.0) -> Client | AsyncClient:
     '''
     Returns a session from an existing token file, using the accessor methods to
     read and write the token. This is an advanced method for users who do not
@@ -924,14 +962,23 @@ def client_from_access_functions(
     :param offload_sync_token_writer: Run the writer in a worker thread for an
                           async client. Enable only for thread-safe writers.
                           Defaults to ``False``.
+    :param token_writer_timeout: Seconds to await a custom coroutine writer,
+                          or None for no deadline. Synchronous writers must
+                          bound their own I/O. Writers must not call back
+                          into their own authenticated async client.
     '''
     if type(offload_sync_token_writer) is not bool:
         raise ValueError('offload_sync_token_writer must be a bool')
+    if token_writer_timeout is not None and (
+            type(token_writer_timeout) not in (float, int)
+            or not math.isfinite(token_writer_timeout) or token_writer_timeout <= 0):
+        raise ValueError('token_writer_timeout must be positive and finite or None')
     token = token_read_func()
 
     # Extract metadata and unpack the token, if necessary
     metadata = TokenMetadata.from_loaded_token(token, token_write_func)
     metadata.offload_sync_token_writer = offload_sync_token_writer
+    metadata.token_writer_timeout = token_writer_timeout
     return _client_from_token_metadata(
         api_key, app_secret, metadata, asyncio, enforce_enums)
 

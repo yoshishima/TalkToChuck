@@ -309,6 +309,13 @@ class ClientFromLoginFlowTest(unittest.TestCase):
                     API_KEY, APP_SECRET, callback_url, self.token_path,
                     callback_timeout=-1)
 
+    def test_invalid_timeouts_rejected_before_startup(self):
+        for value in (True, '30', float('nan'), float('inf'), float('-inf')):
+            with self.subTest(timeout=value), self.assertRaisesRegex(ValueError, 'callback_timeout'):
+                auth.client_from_login_flow(
+                    API_KEY, APP_SECRET, 'https://127.0.0.1:1234', self.token_path,
+                    callback_timeout=value)
+
 
     @patch('schwab.auth.Client')
     @patch('schwab.auth.OAuth2Client', new_callable=MockOAuthClient)
@@ -524,6 +531,7 @@ class CallbackServerReadinessTest(unittest.TestCase):
 
         auth._wait_for_callback_server(
                 self.server, self.callback_port, self.readiness_token)
+        self.assertIs(http_get.call_args.kwargs['trust_env'], False)
 
     @no_duplicates
     @patch('schwab.auth.httpx.get')

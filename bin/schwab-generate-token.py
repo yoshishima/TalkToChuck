@@ -8,17 +8,17 @@ from schwab.scripts import APP_SECRET_ENV_VAR, resolve_app_secret
 
 def main(api_key, app_secret, callback_url, token_path, requested_browser):
     try:
-        schwab.auth.client_from_login_flow(
+        client = schwab.auth.client_from_login_flow(
                 api_key, app_secret, callback_url, token_path,
                 requested_browser=requested_browser, callback_timeout=300)
-        return 0
     except (schwab.auth.RedirectServerError, schwab.auth.RedirectTimeoutError,
             schwab.auth.UnsupportedBrowserCallback) as e:
         print('Failed to fetch a token using a web browser ({}: {}), falling '
               'back to the manual flow'.format(type(e).__name__, e))
 
-    schwab.auth.client_from_manual_flow(api_key, app_secret, callback_url,
-                                        token_path)
+        client = schwab.auth.client_from_manual_flow(
+            api_key, app_secret, callback_url, token_path)
+    client.close_session()
 
     return 0
 

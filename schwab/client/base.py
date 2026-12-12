@@ -377,7 +377,8 @@ class BaseClient(EnumEnforcer, ABC):
 
     def configure_refresh_fallback(self, *, transient=True,
                                    allow_oauth_errors=False,
-                                   min_valid_seconds=30.0):
+                                   min_valid_seconds=30.0,
+                                   retry_cooldown=0.0):
         '''Configure fallback to an unexpired token after a refresh failure.
 
         OAuth rejections are propagated unless explicitly allowed. Configure
@@ -388,11 +389,15 @@ class BaseClient(EnumEnforcer, ABC):
         if (type(min_valid_seconds) not in (int, float)
                 or not math.isfinite(min_valid_seconds) or min_valid_seconds < 0):
             raise ValueError('min_valid_seconds must be a nonnegative finite number')
+        if (type(retry_cooldown) not in (int, float)
+                or not math.isfinite(retry_cooldown) or retry_cooldown < 0):
+            raise ValueError('retry_cooldown must be a nonnegative finite number')
         if not hasattr(self.session, '_schwab_refresh_fallback'):
             raise ValueError('refresh fallback requires a session created by schwab.auth')
         self.session._schwab_refresh_fallback = {
             'transient': transient, 'allow_oauth_errors': allow_oauth_errors,
-            'min_valid_seconds': float(min_valid_seconds)}
+            'min_valid_seconds': float(min_valid_seconds),
+            'retry_cooldown': float(retry_cooldown)}
 
     def _background_refresh_delay(self):
         '''Seconds until Authlib's refresh window, or a periodic recheck.'''

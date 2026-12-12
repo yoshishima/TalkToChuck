@@ -148,6 +148,7 @@ class LoggingPrivacyTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(schwab, 'LOG_REDACTOR', debug.LogRedactor()), \
                 self.assertLogs('schwab.streaming', level=logging.DEBUG) as logs:
             await client._receive()
+            await client.flush_diagnostics()
         self.assertNotIn(marker, '\n'.join(logs.output))
         self.assertIn('REDACTED', '\n'.join(logs.output))
 

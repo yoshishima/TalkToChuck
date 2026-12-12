@@ -282,7 +282,7 @@ class EventLoopOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await asyncio.wait_for(task, 1)).status_code, 201)
         session.post.assert_called_once()
 
-    async def test_cancelled_waiter_can_still_submit_after_pacing(self):
+    async def test_cancelled_waiter_withdraws_order_before_pacing(self):
         import asyncio
         import threading
         import httpx2
@@ -312,9 +312,9 @@ class EventLoopOrderTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await task
                 session.post.assert_not_called()
-            self.assertTrue(await asyncio.to_thread(submitted.wait, 2))
-        session.post.assert_called_once_with(
-            'https://api.schwabapi.com/trader/v1/accounts/account/orders', json=order.build())
+            await asyncio.to_thread(client.close_session)
+        self.assertFalse(submitted.is_set())
+        session.post.assert_not_called()
 
     async def test_threaded_cancel_preserves_order_id_and_account_arguments(self):
         import httpx2

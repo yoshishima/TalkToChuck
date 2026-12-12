@@ -5752,6 +5752,7 @@ class StreamClientTest(IsolatedAsyncioTestCase):
         self.client.add_admin_handler(handler)
         with self.assertLogs('schwab.streaming', level='WARNING') as logs:
             await self.client.handle_message()
+            await self.client.flush_diagnostics()
 
         handler.assert_called_once_with(entry)
         self.assertEqual(1, len(logs.output))
@@ -5778,6 +5779,7 @@ class StreamClientTest(IsolatedAsyncioTestCase):
         with self.assertLogs('schwab.streaming', level='WARNING') as logs:
             with self.assertRaises(schwab.streaming.StreamClosedError):
                 await self.client.chart_equity_subs(['GOOG'])
+            await self.client.flush_diagnostics()
 
         handler.assert_not_called()
         self.assertIn('Received stream notification', '\n'.join(logs.output))
@@ -5796,6 +5798,7 @@ class StreamClientTest(IsolatedAsyncioTestCase):
 
         with self.assertLogs('schwab.streaming', level='WARNING') as logs:
             await self.client.handle_message()
+            await self.client.flush_diagnostics()
 
         # Logged once on receipt, not again when dispatch skips it.
         self.assertEqual(1, len(logs.output))
@@ -5887,6 +5890,7 @@ class StreamClientTest(IsolatedAsyncioTestCase):
 
         with self.assertLogs('schwab.streaming', level='ERROR') as logs:
             await self.client.handle_message()
+            await self.client.flush_diagnostics()
 
         failed_handler.assert_called_once_with(stream_item['data'][0])
         later_handler.assert_called_once_with(stream_item['data'][0])
@@ -5906,6 +5910,7 @@ class StreamClientTest(IsolatedAsyncioTestCase):
 
         with self.assertLogs('schwab.streaming', level='ERROR') as logs:
             await self.client.handle_message()
+            await self.client.flush_diagnostics()
 
         handler.assert_not_called()
         self.assertIn(
@@ -6079,6 +6084,7 @@ class StreamClientTest(IsolatedAsyncioTestCase):
                 1, 'CHART_EQUITY', 'SUBS')))
             await incoming.put(json.dumps(stream_item))
             await asyncio.wait_for(handle_task, timeout=1.0)
+            await self.client.flush_diagnostics()
 
         handler.assert_called_once_with(stream_item['data'][0])
         self.assertIn(
@@ -6113,6 +6119,7 @@ class StreamClientTest(IsolatedAsyncioTestCase):
             await incoming.put(json.dumps(self.success_response(
                 2, 'CHART_EQUITY', 'ADD')))
             await asyncio.wait_for(current_task, timeout=1.0)
+            await self.client.flush_diagnostics()
 
         self.assertIn(
             'Ignoring late response for request 1', '\n'.join(logs.output))
@@ -6410,6 +6417,7 @@ class StreamClientTest(IsolatedAsyncioTestCase):
                 patch('schwab.debug._CAPTURE_RESPONSE_LIMITS', {}), \
                 self.assertLogs(level='DEBUG') as logs:
             await self.login_and_get_socket(ws_connect)
+            await self.client.flush_diagnostics()
         output = '\n'.join(logs.output)
         self.assertNotIn(ACCESS_TOKEN, output)
         self.assertNotIn(self.pref_customer_id, output)

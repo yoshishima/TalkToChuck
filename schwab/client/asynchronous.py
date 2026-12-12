@@ -11,6 +11,20 @@ class AsyncClient(BaseClient):
         self._refresh_stop = None
         self._refresh_task = None
         self._order_throttle_lock = asyncio.Lock()
+        self._transport_pacing = isinstance(self.session, httpx2.AsyncClient)
+        if self._transport_pacing:
+            self.session.event_hooks['request'].append(self._before_send)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        try:
+            await self.close_async_session()
+        except Exception as error:
+            if exc is None:
+                raise
+            exc.add_note(f'HTTP session cleanup also failed ({type(error).__name__})')
 
     def start_token_refresh(self):
         '''Start an optional background refresh task on the current loop.'''
@@ -54,9 +68,14 @@ class AsyncClient(BaseClient):
         if task is not asyncio.current_task():
             await asyncio.shield(task)
 
-    async def close_async_session(self):
-        await AsyncClient.stop_token_refresh(self)
-        await self.session.aclose()
+    async def close_async_session(self, *, timeout=30.0):
+        async with asyncio.timeout(timeout):
+            await AsyncClient.stop_token_refresh(self)
+            await self.session.aclose()
+
+    async def _before_send(self, request):
+        if request.method in ('POST', 'PUT', 'DELETE'):
+            await AsyncClient._throttle_order(self, request.url.path)
 
     async def _throttle_order(self, path):
         if not self._is_order_mutation(path) or not self._order_min_interval:
@@ -97,33 +116,36 @@ class AsyncClient(BaseClient):
         return resp
 
     async def _post_request(self, path, data):
-        await AsyncClient._throttle_order(self, path)
         dest = 'https://api.schwabapi.com' + path
 
         req_num = self._log_request('POST', dest, data)
 
+        if not self._transport_pacing:
+            await AsyncClient._throttle_order(self, path)
         resp = await self.session.post(dest, json=data)
         self._log_response(resp, req_num)
         self._check_order_response(path, resp)
         return resp
 
     async def _put_request(self, path, data):
-        await AsyncClient._throttle_order(self, path)
         dest = 'https://api.schwabapi.com' + path
 
         req_num = self._log_request('PUT', dest, data)
 
+        if not self._transport_pacing:
+            await AsyncClient._throttle_order(self, path)
         resp = await self.session.put(dest, json=data)
         self._log_response(resp, req_num)
         self._check_order_response(path, resp)
         return resp
 
     async def _delete_request(self, path):
-        await AsyncClient._throttle_order(self, path)
         dest = 'https://api.schwabapi.com' + path
 
         req_num = self._log_request('DELETE', dest)
 
+        if not self._transport_pacing:
+            await AsyncClient._throttle_order(self, path)
         resp = await self.session.delete(dest)
         self._log_response(resp, req_num)
         self._check_order_response(path, resp)

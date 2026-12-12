@@ -56,7 +56,11 @@ def latest_order_main(sys_args):
     args = parser.parse_args(args=sys_args)
     client = client_from_token_file(
             args.token_file, args.api_key, resolve_app_secret(args.app_secret))
+    with client:
+        return _print_latest_order(client, args)
 
+
+def _print_latest_order(client, args):
     # If the account ID is specified, find the corresponding account hash
     if args.account_id is not None:
         r = client.get_account_numbers()

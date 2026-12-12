@@ -182,9 +182,9 @@ Timeout Management
 ++++++++++++++++++
 
 Timeouts for HTTP calls are managed under the hood by the ``httpx2`` library.
-``schwab-py`` defaults to 30 seconds, which experience has shown should be more 
-than enough to allow even the slowest API calls to complete. A different timeout 
-specification can be set using this method:
+The default of 30 seconds applies separately to connecting, waiting for a pool
+slot, reading and writing. A progressing response, refresh or retries may take
+longer overall.
 
 .. automethod:: schwab.client.Client.set_timeout
 
@@ -195,6 +195,12 @@ Closing the HTTP Session
 
 Clients keep a pool of HTTP connections open. Close it when you are done with a
 client, for example before discarding it in a long-running process:
+
+Use ``with client:`` for synchronous clients or ``async with client:`` for async
+clients. Both close methods accept a ``timeout`` in seconds, defaulting to 30.
+Pass ``None`` for an unlimited wait. If synchronous shutdown times out while
+draining workers, new wrapper submissions are rejected and the pool stays
+open. Call close again after outstanding work finishes.
 
 Clients created by the authentication helpers retain idle connections for up
 to 60 seconds. The server or network may close them sooner; keeping a connection
@@ -221,9 +227,12 @@ does not guarantee that Schwab will accept the token. An OAuth error such as
 ``invalid_grant`` still propagates by default because credentials may have been
 revoked. ``configure_refresh_fallback(transient=False)`` disables transient
 fallback; ``allow_oauth_errors=True`` explicitly also allows OAuth rejections.
-Concurrent callers waiting on the same refresh may share an eligible fallback
-while the token has sufficient lifetime. A later request attempts refresh again.
-Use that option only if the application can handle rejected credentials.
+Concurrent requests waiting for the same token refresh share a failure even
+when the old token cannot be used. A later request attempts refresh again by
+default. Set ``retry_cooldown`` in ``configure_refresh_fallback()`` to suppress
+repeated refresh attempts for that many seconds after a transient failure.
+During this interval the client still checks token eligibility and raises
+``schwab.auth.RefreshCooldownError`` if it cannot safely continue.
 ``min_valid_seconds`` adjusts the minimum remaining lifetime. Persistence
 errors and failures after a token has changed are never suppressed. Configure
 the policy before sharing a client between threads or tasks.
@@ -250,16 +259,19 @@ methods run the corresponding operation in a worker thread; other calls can use
 use from that thread. When order pacing is enabled, these wrappers use a
 client-owned worker to admit submissions in FIFO order. HTTP calls can overlap
 once their pacing interval has elapsed, so responses may complete out of order.
-Closing the synchronous client waits for its submitted
-pool work to finish before closing the HTTP session. In an async application,
-use ``await asyncio.to_thread(client.close_session)`` to keep the loop responsive.
-Once the worker has started, it can send an order even
-after the awaiting task is canceled, including when it was still waiting for
-the order pacing interval. To retrieve the eventual response after a caller
-timeout, keep a reference to the order task and use
-``await asyncio.wait_for(asyncio.shield(task), timeout)``. If the worker
-itself times out, reconcile the outcome with the broker before resubmitting.
+The wrappers copy order arguments before queueing. Closing the synchronous
+client drains both paced and unpaced wrapper workers. In async code use
+``await asyncio.to_thread(client.close_session)``.
 
+Cancellation before the final send decision withdraws the submission. After
+that decision, direct cancellation raises ``schwab.client.OrderInFlight``, a
+subclass of ``asyncio.CancelledError``. Its ``outcome`` is a concurrent future.
+Use ``await asyncio.wrap_future(exc.outcome)`` to retrieve the result. A caller
+timeout may wrap cancellation. To let an operation continue deliberately, keep
+a reference to the order task and use
+``await asyncio.wait_for(asyncio.shield(task), timeout)``. Reconcile uncertain
+outcomes before submitting again. These wrapper semantics apply to the
+synchronous client's worker methods.
 
 +++++++++
 Token Age
@@ -576,9 +588,10 @@ responses. Call ``client.configure_order_requests(raise_for_status=True)`` to
 raise ``httpx2.HTTPStatusError`` for unsuccessful order responses; the response
 and headers remain available on the exception. Optionally set, for example,
 ``min_interval=0.25`` to space this client's order submission, replacement, and
-cancellation attempts by at least that many seconds. This is a local pacing
-control, not a guarantee of compliance with Schwab's rate limits: other clients,
-refresh latency, network timing, and server rules also matter. Configure it
+cancellation attempts by at least that many seconds. Standard HTTPX2 sessions
+pace requests after authentication in a request hook. Custom sessions without
+that hook are paced before their method call. Actual arrival times still depend
+on transport scheduling and the network. Configure it
 before sharing the client across threads or tasks. No order mutation is retried,
 including after a 429 or 5xx; a server error may leave the outcome uncertain.
 

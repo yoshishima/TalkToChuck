@@ -444,3 +444,15 @@ Initial token creation and loading remain synchronous.
 Custom synchronous token writers retain their existing event-loop-thread
 execution and should finish promptly. They are not automatically moved to a
 worker thread because they may depend on thread-local resources.
+
+With ``client_from_access_functions()``, set ``offload_sync_token_writer=True``
+only for a thread-safe writer. Give synchronous storage operations their own
+I/O deadlines. A custom coroutine writer has a 30-second timeout by default.
+Set ``token_writer_timeout`` to a positive duration in seconds or ``None`` to
+disable that deadline. An async token writer calling its own authenticated
+client raises ``RuntimeError`` because the refresh is waiting for that writer.
+
+The browser callback probe ignores environment proxies for the literal
+loopback address. The callback timeout starts after the browser launch
+attempt. It accepts finite positive seconds, zero or ``None``. The last two
+values allow an indefinite wait.

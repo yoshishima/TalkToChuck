@@ -1,2 +1,2 @@
-from .synchronous import Client
+from .synchronous import Client, OrderInFlight
 from .asynchronous import AsyncClient
