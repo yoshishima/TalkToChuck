@@ -133,10 +133,11 @@ console when the program exits. You can enable this by calling this method
 Bug-report logging captures buffered HTTP bodies up to 32 KiB. Larger responses
 produce a size-limit marker before JSON parsing. Set ``max_response_bytes``
 when enabling capture to adjust the limit, or use zero for response metadata
-only. Overlapping captures use the smallest active limit. JSON bodies are sanitized
-before reaching either the bug-report recorder or ordinary application handlers;
-non-JSON bodies are omitted. Financial details that are not recognized as secret
-fields can remain in these explicitly enabled diagnostics.
+only. Overlapping captures use the smallest active limit. The logger redacts
+account hashes and other recognized identifiers before sending JSON bodies to
+the bug report or application handlers. It omits non-JSON bodies and JSON that
+exceeds Python's nesting or integer limits. Other financial details can remain
+in these explicitly enabled diagnostics.
 
 This method will redact the logs to scrub them of common secrets, like account 
 IDs, tokens, access keys, etc. However, this redaction is not guaranteed to be 

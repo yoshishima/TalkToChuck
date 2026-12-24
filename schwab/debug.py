@@ -418,12 +418,17 @@ def register_redactions_from_response(resp, *, return_sanitized=False):
         return success
     except (json.decoder.JSONDecodeError, UnicodeDecodeError):
         return '<non-JSON response body omitted>' if return_sanitized else True
+    except (ValueError, RecursionError):
+        # Python limits integer digits and nesting depth even for small JSON
+        # bodies. Capture must never hide a completed request's response.
+        return '<response body omitted: JSON limit reached>' if return_sanitized else True
 
 
 def register_redactions(obj, key_path=None,
                         bad_patterns=(
                             'auth', 'acl', 'displayname', 'id', 'key', 'token',
-                            'accountnumber', 'hashvalue', 'firstname',
+                            'accountnumber', 'accounthash', 'account_hash',
+                            'hashvalue', 'firstname',
                             'lastname', 'nickname'),
                         whitelisted=frozenset((
                             'requestid',

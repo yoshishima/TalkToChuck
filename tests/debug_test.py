@@ -2,8 +2,11 @@ import atexit
 import io
 import json
 import logging
-import schwab
+import sys
 import unittest
+
+import httpx2
+import schwab
 
 from schwab.client import Client
 from .utils import MockResponse, no_duplicates
@@ -122,18 +125,22 @@ class OrdinaryLoggingTest(unittest.TestCase):
     def test_bug_report_redacts_before_propagating_to_root(self):
         client = Client('test-api-key', Mock())
         secret = 'private-"account\\\u00e9'
-        response = MockResponse({'accountNumber': secret}, 200)
+        response = MockResponse({'accountNumber': secret, 'details': [
+            {'accountHash': 'private-hash'}, {'account_hash': 'other-hash'}]}, 400)
+        report = io.StringIO()
         with patch.object(schwab, 'LOG_REDACTOR', schwab.debug.LogRedactor()):
-            writer = schwab.debug._enable_bug_report_logging(output=io.StringIO())
+            writer = schwab.debug._enable_bug_report_logging(output=report)
             try:
                 with self.assertLogs(level='DEBUG') as logs:
                     client._log_response(response, 1)
-                output = '\n'.join(logs.output)
-                self.assertNotIn(secret, output)
-                self.assertNotIn(json.dumps(secret), output)
-                self.assertIn('REDACTED', output)
             finally:
                 writer()
+        for output in ('\n'.join(logs.output), report.getvalue()):
+            self.assertNotIn(secret, output)
+            self.assertNotIn(json.dumps(secret), output)
+            self.assertNotIn('private-hash', output)
+            self.assertNotIn('other-hash', output)
+            self.assertIn('REDACTED', output)
 
     def test_registered_secrets_redacted_before_root_handler(self):
         with patch.object(schwab, 'LOG_REDACTOR', schwab.debug.LogRedactor()):
@@ -281,6 +288,26 @@ class RegisterRedactionsTest(unittest.TestCase):
         register_redactions.assert_not_called()
 
 class EnableDebugLoggingTest(unittest.TestCase):
+
+    def test_json_parser_limits_do_not_hide_successful_order_responses(self):
+        depth = sys.getrecursionlimit() + 1
+        bodies = [b'[' * depth + b']' * depth]
+        if limit := sys.get_int_max_str_digits():
+            bodies.append(b'9' * (limit + 1))
+        for body in bodies:
+            with self.subTest(prefix=body[:1]), Client('synthetic', Mock()) as client:
+                response = httpx2.Response(201, content=body)
+                client.session.post.return_value = response
+                output = io.StringIO()
+                finish = schwab.debug._enable_bug_report_logging(
+                    output=output, loggers=[client.logger])
+                try:
+                    self.assertIs(client.place_order('acct', {}), response)
+                finally:
+                    finish()
+                self.assertIn('response: 201', output.getvalue())
+                self.assertIn('body omitted', output.getvalue())
+                self.assertNotIn(body.decode(), output.getvalue())
 
     def test_large_body_is_omitted_before_parsing_or_logging(self):
         client = Client('synthetic', Mock())
