@@ -27,6 +27,11 @@ def _copy_price_value(value):
     if isinstance(value, Decimal):
         if not value.is_finite():
             raise ValueError('price must be finite')
+        # Count the fixed-point digits before expanding a compact exponent.
+        whole_digits = 1 if value.is_zero() else max(1, value.adjusted() + 1)
+        fractional_digits = max(0, -value.as_tuple().exponent)
+        if whole_digits + fractional_digits > _MAX_PRICE_PRECISION:
+            raise ValueError('price is too large to format')
         return format(value, 'f')
     return value
 

@@ -605,7 +605,9 @@ prices passed through ``copy_price`` or ``copy_stop_price`` retain all digits
 as strings. Nonfinite Decimal inputs are rejected. Numeric price formatting is
 independent of the caller's Decimal precision and rounding traps. Inputs
 requiring more than 10,000 digits of formatting precision raise ``ValueError``
-to prevent unbounded allocation.
+to prevent unbounded allocation. For copied Decimal prices, this limit counts
+all digits in the fixed-point string, including zeros added when expanding an
+exponent.
 
 Decimal quantities are accepted, subject to the existing positive and
 whole-option-contract checks. At build time, integral values become integers;

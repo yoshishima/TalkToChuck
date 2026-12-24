@@ -515,6 +515,19 @@ class OrderBuilderTest(unittest.TestCase):
         }, self.order_builder.build()))
 
     @no_duplicates
+    def test_copy_decimal_price_bounds_fixed_point_expansion(self):
+        for method, key in (('copy_price', 'price'), ('copy_stop_price', 'stopPrice')):
+            copy = getattr(self.order_builder, method)
+            for value in ('1e10000', '1e-10000', '0e-10000', '1e1000000', '1e-1000000'):
+                with self.subTest(method=method, value=value):
+                    with self.assertRaisesRegex(ValueError, 'too large'):
+                        copy(Decimal(value))
+            for value in ('1e9999', '1e-9999', '0e10000', '1.234500'):
+                with self.subTest(method=method, value=value):
+                    result = copy(Decimal(value)).build()[key]
+                    self.assertEqual(format(Decimal(value), 'f'), result)
+
+    @no_duplicates
     def test_copy_price_hopelessly_invalid(self):
         self.order_builder.copy_price(['hopelessly invalid'])
         self.assertFalse(has_diff({
