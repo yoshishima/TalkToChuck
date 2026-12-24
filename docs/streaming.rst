@@ -223,7 +223,8 @@ services have dedicated capacity outside that pool. The default
 ``handler_limits={'ACCT_ACTIVITY': 8, 'ADMIN': 2}`` reserves those slots.
 Pass a different mapping of wire service names to positive integers to
 replace the defaults, or an empty mapping to share all slots. The
-``pending_handler_counts()`` method reports pending work by service.
+``pending_handler_counts()`` method reports pending work by service. Each
+invocation counts separately, even when several return the same future.
 
 Use ``sequential_handler_services={'ACCT_ACTIVITY'}`` to run coroutine
 handlers for a service in dispatch order. Handlers that start their own

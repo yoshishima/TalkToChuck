@@ -379,6 +379,38 @@ class StreamIOTest(unittest.IsolatedAsyncioTestCase):
         finally:
             blocked.set()
 
+    async def test_shared_future_releases_every_service_slot(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                client, socket = self.stream(
+                    max_pending_handler_tasks=1, handler_limits={'ACCT_ACTIVITY': 1})
+                future = asyncio.get_running_loop().create_future()
+                seen = []
+
+                def handler(message):
+                    seen.append(message['seq'])
+                    return future if message['seq'] < 2 else None
+
+                client.add_level_one_equity_handler(handler)
+                client.add_account_activity_handler(handler)
+                for n in range(4):
+                    service = 'ACCT_ACTIVITY' if n % 2 else 'LEVELONE_EQUITIES'
+                    socket.incoming.put_nowait(json.dumps(frame(n, service)))
+                await client.handle_message()
+                await client.handle_message()
+                self.assertEqual(client.pending_handler_counts(),
+                                 {'LEVELONE_EQUITIES': 1, 'ACCT_ACTIVITY': 1})
+                if cancel:
+                    future.cancel()
+                else:
+                    future.set_result(None)
+                await asyncio.sleep(0)
+                self.assertFalse(client.pending_handler_counts())
+                async with asyncio.timeout(1):
+                    await client.handle_message()
+                    await client.handle_message()
+                self.assertEqual(seen, [0, 1, 2, 3])
+
     async def test_handler_timeout_reports_and_releases_capacity(self):
         error = asyncio.get_running_loop().create_future()
         client, socket = self.stream(handler_timeout=0.03, on_handler_error=error.set_result)

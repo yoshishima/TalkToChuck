@@ -418,7 +418,7 @@ class StreamClient(EnumEnforcer):
                for k, v in self._handler_limits.items()):
             raise ValueError('handler_limits must map service names to positive integers')
         self._service_slots = {}
-        self._handler_capacity = {}
+        self._handler_capacity = defaultdict(list)
         self._dispatch_queues = {}
         self._dispatch_workers = set()
         self._deferred_count = 0
@@ -1211,8 +1211,9 @@ class StreamClient(EnumEnforcer):
     def pending_handler_counts(self):
         """Return active and queued handler counts by wire service name."""
         counts = defaultdict(int)
-        for service, _ in self._handler_capacity.values():
-            counts[service] += 1
+        for reservations in self._handler_capacity.values():
+            for service, _ in reservations:
+                counts[service] += 1
         for service, queue in self._dispatch_queues.items():
             for _, state, _, _ in queue:
                 counts[service] += len(state.handlers) - state.next_handler
@@ -1230,9 +1231,8 @@ class StreamClient(EnumEnforcer):
             await asyncio.shield(worker)
 
     def _release_handler_capacity(self, task):
-        capacity = self._handler_capacity.pop(task, None)
-        if capacity is not None:
-            capacity[1].release()
+        for _, slots in self._handler_capacity.pop(task, ()):
+            slots.release()
 
     def _handler_task_done(self, task):
         self._handler_tasks.discard(task)
@@ -1433,9 +1433,12 @@ class StreamClient(EnumEnforcer):
                     result = handler(handler_message)
                 if inspect.isawaitable(result):
                     task = self._schedule_handler(service, result)
-                    self._handler_tasks.add(task)
-                    self._handler_capacity[task] = (service, slots)
-                    task.add_done_callback(self._handler_task_done)
+                    # Multiple invocations can return one in-flight Future.
+                    # Observe completion once and release every acquired slot.
+                    self._handler_capacity[task].append((service, slots))
+                    if task not in self._handler_tasks:
+                        self._handler_tasks.add(task)
+                        task.add_done_callback(self._handler_task_done)
                     release_slot = False
             except Exception as exception:
                 self._log_handler_exception(
