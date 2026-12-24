@@ -23,6 +23,26 @@ class GeneratedNumericPriceTest(unittest.TestCase):
         return OrderBuilder().add_option_leg(
             OptionInstruction.BUY_TO_OPEN, 'SYNTHETIC', 1)
 
+    def test_decimal_fields_and_leg_quantities_retain_exact_integers(self):
+        value = Decimal('9007199254740993.0')  # 2**53 + 1 would round as a float
+        original = (OrderBuilder().set_quantity(value)
+                    .set_activation_price(value)
+                    .set_stop_price_offset(value)
+                    .add_equity_leg(EquityInstruction.BUY, 'SYNTHETIC', value)
+                    .add_option_leg(OptionInstruction.BUY_TO_OPEN, 'OPTION', value))
+        self.assertEqual(original.build(), self.rebuild(original).build())
+
+    def test_decimal_validation_is_preserved_in_generated_code(self):
+        value = Decimal('0.999999999999999999')
+        for original in (OrderBuilder().set_quantity(value),
+                         OrderBuilder().set_activation_price(value),
+                         OrderBuilder().set_stop_price_offset(value),
+                         OrderBuilder().add_equity_leg(
+                             EquityInstruction.BUY, 'SYNTHETIC', value)):
+            for builder in (original, self.rebuild(original)):
+                with self.assertRaisesRegex(ValueError, 'without loss'):
+                    builder.build()
+
     def test_numeric_option_prices_and_stops_retain_build_behavior(self):
         for setter, key in (('set_price', 'price'),
                             ('set_stop_price', 'stopPrice')):

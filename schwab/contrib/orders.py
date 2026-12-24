@@ -2,6 +2,7 @@ import autopep8
 import schwab
 
 from collections import defaultdict
+from decimal import Decimal
 
 
 class UnrepeatableOrderError(ValueError):
@@ -186,8 +187,8 @@ def code_for_builder(builder, var_name=None):
     :param builder: :class:`~schwab.orders.generic.OrderBuilder` to generate.
     :param var_name: If set, emit code that assigns the builder to a variable
                      with this name.
-    Numeric prices retain their numeric-price behavior when the generated
-    builder is built or modified.
+    Numeric prices and Decimal inputs retain their precision and validation
+    when the generated builder is built or modified.
     :raises UnrepeatableOrderError: If children cannot be represented by the
                                     supported TRIGGER/OCO helpers, or are not
                                     OrderBuilder instances.
@@ -252,6 +253,15 @@ class OneCancelsOtherAST:
         self.parent.render_fields(imports, lines, paren_depth)
 
 
+def _render_literal(imports, value, *, numeric_price=False):
+    # Numeric prices have already been formatted as strings by the builder.
+    # A bare Decimal literal could be parsed as a float before validation.
+    if numeric_price or isinstance(value, Decimal):
+        imports['decimal'].add('Decimal')
+        return 'Decimal({!r})'.format(str(value))
+    return repr(value)
+
+
 class FieldAST:
     def __init__(self, setter_name, enum_type, value, *, numeric_price=False):
         self.setter_name = setter_name
@@ -261,14 +271,11 @@ class FieldAST:
 
     def render(self, imports, lines, paren_depth=0):
         value = self.value
-        if self.numeric_price:
-            imports['decimal'].add('Decimal')
-            value = 'Decimal({!r})'.format(value)
-        elif self.enum_type:
+        if self.enum_type:
             imports[self.enum_type.__module__].add(self.enum_type.__qualname__)
             value = self.enum_type.__qualname__ + '.' + value
-        elif isinstance(value, str):
-            value = repr(value)
+        else:
+            value = _render_literal(imports, value, numeric_price=self.numeric_price)
 
         lines.append(f'.{self.setter_name}({value})')
 
@@ -282,7 +289,7 @@ class EquityOrderLegAST:
     def render(self, imports, lines, paren_depth=0):
         imports['schwab.orders.common'].add('EquityInstruction')
         lines.append('.add_equity_leg(EquityInstruction.{}, {!r}, {})'.format(
-            self.instruction, self.symbol, self.quantity))
+            self.instruction, self.symbol, _render_literal(imports, self.quantity)))
 
 
 class OptionOrderLegAST:
@@ -294,7 +301,7 @@ class OptionOrderLegAST:
     def render(self, imports, lines, paren_depth=0):
         imports['schwab.orders.common'].add('OptionInstruction')
         lines.append('.add_option_leg(OptionInstruction.{}, {!r}, {})'.format(
-            self.instruction, self.symbol, self.quantity))
+            self.instruction, self.symbol, _render_literal(imports, self.quantity)))
 
 
 class GenericBuilderAST:
