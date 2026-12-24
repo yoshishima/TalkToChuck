@@ -309,6 +309,39 @@ class StreamIOTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)
         self.assertEqual(calls, ['acct', 0, 1, 2, 3, 4])
 
+    async def test_last_slot_taken_mid_entry_does_not_block_account_activity(self):
+        for options in (
+            {'handler_limits': {'LEVELONE_EQUITIES': 1, 'ACCT_ACTIVITY': 1}},
+            {'sequential_handler_services': {'LEVELONE_EQUITIES'},
+             'max_pending_handler_tasks': 1},
+        ):
+            with self.subTest(options=options):
+                client, socket = self.stream(**options)
+                account_seen = asyncio.Event()
+                calls = []
+
+                async def first(message):
+                    await account_seen.wait()
+                    calls.append(('first', message['seq']))
+                    message['content'][0]['BID_PRICE'] = -1
+
+                def second(message):
+                    calls.append(('second', message['content'][0]['BID_PRICE']))
+
+                client.add_level_one_equity_handler(first)
+                client.add_level_one_equity_handler(second)
+                client.add_account_activity_handler(lambda m: account_seen.set())
+                socket.incoming.put_nowait(json.dumps({
+                    'data': (frame(1)['data'] + frame(2)['data']
+                             + frame(3, 'ACCT_ACTIVITY')['data'])}))
+                async with asyncio.timeout(1):
+                    await client.handle_message()
+                    self.assertTrue(account_seen.is_set())
+                    while client.pending_handler_counts():
+                        await asyncio.sleep(0)
+                self.assertEqual(calls, [('first', 1), ('second', 1),
+                                         ('first', 2), ('second', 2)])
+
     async def test_service_limit_and_bounded_backlog(self):
         client, socket = self.stream(handler_limits={'LEVELONE_EQUITIES': 1},
                                      max_pending_messages=1)

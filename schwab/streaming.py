@@ -1370,9 +1370,10 @@ class StreamClient(EnumEnforcer):
             if service not in self._service_slots:
                 self._service_slots[service] = asyncio.Semaphore(self._handler_limits[service])
             slots = self._service_slots[service]
-        if (defer and handlers and (service in self._dispatch_queues or
-                (slots.locked() and (service in self._sequential_handler_services
-                                     or service in self._handler_limits)))):
+        can_defer = defer and (service in self._sequential_handler_services
+                               or service in self._handler_limits)
+        if can_defer and handlers and (
+                service in self._dispatch_queues or slots.locked()):
             await self._defer_dispatch(service, message, dispatch_state, label_message)
             return
         owns_message = False
@@ -1401,6 +1402,12 @@ class StreamClient(EnumEnforcer):
                                 for row in message['content']))
         for index in range(dispatch_state.next_handler, len(handlers)):
             handler = handlers[index]
+            # An earlier handler for this same entry may have taken the
+            # last slot. Queue only the uncalled handlers, retaining the
+            # already labeled message and the current dispatch position.
+            if can_defer and slots.locked():
+                await self._defer_dispatch(service, message, dispatch_state, False)
+                return
             # Apply backpressure before invoking a handler or creating a task.
             await slots.acquire()
             if generation != self._connection_generation:

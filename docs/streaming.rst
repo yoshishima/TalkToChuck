@@ -228,10 +228,11 @@ replace the defaults, or an empty mapping to share all slots. The
 Use ``sequential_handler_services={'ACCT_ACTIVITY'}`` to run coroutine
 handlers for a service in dispatch order. Handlers that start their own
 tasks before returning can perform work before acquiring the service lock.
-When a sequential or dedicated service fills its slots, its remaining events
-wait in a FIFO queue so other services can continue. Across these queues the
-count and byte limits are the same as for the incoming message buffer, with
-a separate budget. Overflow closes the stream. Shared, nonsequential services
+When a sequential or dedicated service fills its slots, the remaining handlers
+for the current event and subsequent events wait in a FIFO queue so other
+services can continue. Together these queues have the same count and byte
+limits as the incoming message buffer, with a separate budget. Overflow
+closes the stream. Shared, nonsequential services
 apply backpressure directly to the consumer. Keep one consumption loop.
 
 Handlers should finish promptly. Optional ``handler_timeout`` limits each
