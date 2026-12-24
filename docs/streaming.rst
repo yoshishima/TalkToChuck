@@ -731,7 +731,8 @@ count limit and the byte limit must be positive integers.
 of queued decoded objects, including keys and values. Parse errors are charged
 for their raw payload. Custom decoder objects contribute their shallow size.
 Pure acknowledgements are accepted when the queue is exactly full. A mixed
-frame must fit its data and notifications before any reply succeeds.
+frame must fit its data and notifications before any reply succeeds, even
+when a consumer is waiting for the next message.
 If another message would exceed the limit, pending callers receive
 ``StreamBufferOverflowError`` (a ``StreamClosedError``), the connection closes,
 and buffered messages are discarded. Reconnect, resubscribe, and reconcile

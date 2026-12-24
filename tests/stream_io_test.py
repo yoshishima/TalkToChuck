@@ -215,6 +215,25 @@ class StreamIOTest(unittest.IsolatedAsyncioTestCase):
                         await client.handle_message()
                     await asyncio.wait_for(socket.closed.wait(), 1)
 
+    async def test_mixed_frame_byte_limit_applies_with_waiting_consumer(self):
+        for payload in (frame(1), {'notify': [{'heartbeat': '123'}]}):
+            with self.subTest(payload=payload):
+                client, socket = self.stream(max_pending_message_bytes=64)
+                socket.payload = payload
+                seen = []
+                client.add_level_one_equity_handler(seen.append)
+                consumer = asyncio.create_task(client.handle_message())
+                await asyncio.sleep(0)
+                self.assertTrue(client._message_waiters)
+                results = await asyncio.wait_for(asyncio.gather(
+                    client.level_one_equity_subs('X'), consumer,
+                    return_exceptions=True), 1)
+                for result in results:
+                    self.assertIsInstance(result, StreamBufferOverflowError)
+                self.assertFalse(client._subscriptions)
+                self.assertFalse(seen)
+                self.assertIsNone(client._socket)
+
     async def test_bursts_share_loop_during_ack_and_drain(self):
         client, socket = self.stream()
         socket.frames = [frame(n) for n in range(64)]

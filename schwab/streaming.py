@@ -796,8 +796,10 @@ class StreamClient(EnumEnforcer):
                 if self._shutdown_task is shutdown and shutdown.done():
                     self._shutdown_task = None
 
-    async def _queue_frame(self, message):
-        if not self._overflow_items and self._has_message_waiters():
+    async def _queue_frame(self, message, *, mixed=False):
+        # Ordinary data can go directly to a waiting consumer. Mixed frames
+        # must fit the buffer budget before any reply can be acknowledged.
+        if not mixed and not self._overflow_items and self._has_message_waiters():
             self._buffer_message(message, size=0)
             return
         if len(self._overflow_items) >= self._max_pending_messages:
@@ -883,7 +885,9 @@ class StreamClient(EnumEnforcer):
                     await self._queue_frame(msg)
                 else:
                     if 'data' in msg or 'notify' in msg:
-                        await self._queue_frame({k: v for k, v in msg.items() if k != 'response'})
+                        await self._queue_frame(
+                            {k: v for k, v in msg.items() if k != 'response'},
+                            mixed=True)
                     pending = self._response_waiters
                     if len(msg['response']) > 1:
                         pending = pending.copy()
