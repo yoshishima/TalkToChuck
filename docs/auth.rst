@@ -445,6 +445,12 @@ and cancellation waits for an in-progress write to finish. Write errors
 propagate to the caller; in-memory token metadata retains the refreshed token.
 Initial token creation and loading remain synchronous.
 
+Login and refresh validate the token endpoint response before replacing the
+session or stored credentials. If present, the token type must be Bearer,
+the refresh token must be a nonempty string, and expiration fields must
+indicate a positive remaining lifetime. A refresh response can omit the
+refresh token to retain the existing one.
+
 Custom synchronous token writers retain their existing event-loop-thread
 execution and should finish promptly. They are not automatically moved to a
 worker thread because they may depend on thread-local resources.

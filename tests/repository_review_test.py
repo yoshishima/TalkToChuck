@@ -16,7 +16,9 @@ class LoginRefreshTest(unittest.IsolatedAsyncioTestCase):
     def test_initial_exchange_rejects_invalid_token_before_write(self):
         oauth_class = auth.OAuth2Client
         for status, payload, exception in ((429, {'message': 'slow down'}, httpx.HTTPStatusError),
-                                           (200, {}, ValueError), (200, {'access_token': ' '}, ValueError)):
+                                           (200, {}, ValueError), (200, {'access_token': ' '}, ValueError),
+                                           (200, {'access_token': 'new', 'token_type': 'other'}, ValueError),
+                                           (200, {'access_token': 'new', 'refresh_token': None}, ValueError)):
             with self.subTest(status=status, payload=payload):
                 def respond(request):
                     self.assertEqual(str(request.url), auth.TOKEN_ENDPOINT)
@@ -35,9 +37,21 @@ class LoginRefreshTest(unittest.IsolatedAsyncioTestCase):
         import time
         from schwab.orders.equities import equity_buy_market
 
+        cases = [(429, True, {'message': 'unavailable'}),
+                 (429, False, {'message': 'unavailable'}),
+                 (200, True, {})]
+        for field, invalid_values in {
+            'token_type': ('unknown', None, False),
+            'refresh_token': (None, '', '   ', 42),
+            'expires_in': (None, 0, -1, True, 'invalid'),
+            'expires_at': (None, 1, 'invalid'),
+        }.items():
+            for value in invalid_values:
+                cases.append((200, True, {'access_token': 'new', field: value}))
         for asynchronous in (False, True):
-            for status, fallback in ((429, True), (429, False), (200, True)):
-                with self.subTest(asynchronous=asynchronous, status=status, fallback=fallback):
+            for status, fallback, payload in cases:
+                with self.subTest(asynchronous=asynchronous, status=status,
+                                  fallback=fallback, payload=payload):
                     calls = []
                     original = {'access_token': 'existing', 'refresh_token': 'refresh',
                                 'token_type': 'Bearer', 'expires_at': int(time.time()) + 180}
@@ -45,7 +59,7 @@ class LoginRefreshTest(unittest.IsolatedAsyncioTestCase):
                     def respond(request):
                         calls.append(request.url.path)
                         if str(request.url) == auth.TOKEN_ENDPOINT:
-                            return httpx.Response(status, json={'message': 'unavailable'})
+                            return httpx.Response(status, json=payload)
                         self.assertEqual(request.headers['Authorization'], 'Bearer existing')
                         return httpx.Response(201)
 
@@ -81,6 +95,21 @@ class LoginRefreshTest(unittest.IsolatedAsyncioTestCase):
                             await client.close_async_session()
                         else:
                             client.close_session()
+
+    async def test_omitted_refresh_token_keeps_existing_value(self):
+        from .order_io_test import make_client
+
+        def respond(request):
+            if str(request.url) == auth.TOKEN_ENDPOINT:
+                return httpx.Response(200, json={
+                    'access_token': 'new', 'token_type': 'bEaReR', 'expires_in': '1800'})
+            return httpx.Response(200)
+
+        writer = Mock()
+        async with make_client(respond, asynchronous=True, writer=writer) as client:
+            await client.get_accounts()
+            self.assertEqual(client.session.token['refresh_token'], 'refresh')
+            self.assertEqual(writer.call_args.args[0]['token']['refresh_token'], 'refresh')
 
     async def test_new_login_refreshes_and_persists_for_both_clients(self):
         for asynchronous in (False, True):

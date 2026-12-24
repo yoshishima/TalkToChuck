@@ -265,6 +265,27 @@ def _validate_token_response(response):
     access_token = payload.get('access_token') if isinstance(payload, dict) else None
     if not isinstance(access_token, str) or not access_token.strip():
         raise ValueError('Token endpoint response is missing a valid access token')
+    token_type = payload.get('token_type', 'Bearer')
+    if not isinstance(token_type, str) or token_type.lower() != 'bearer':
+        raise ValueError('Token endpoint response has an unsupported token_type')
+    # Authlib retains the previous refresh token only if this field is absent.
+    if 'refresh_token' in payload:
+        refresh_token = payload['refresh_token']
+        if not isinstance(refresh_token, str) or not refresh_token.strip():
+            raise ValueError('Token endpoint response has an invalid refresh_token')
+    for field in ('expires_in', 'expires_at'):
+        if field not in payload:
+            continue
+        # Accept the numeric strings Authlib also converts to integer seconds.
+        raw = payload[field]
+        try:
+            seconds = int(raw)
+            valid = (not isinstance(raw, bool) and math.isfinite(seconds)
+                     and seconds > (time.time() if field == 'expires_at' else 0))
+        except (ValueError, TypeError, OverflowError):
+            valid = False
+        if not valid:
+            raise ValueError(f'Token endpoint response has an invalid {field}')
     return response
 
 
