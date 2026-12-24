@@ -38,9 +38,9 @@ setuptools.setup(
     # cancellation; 17.4 also fixes fragmented-message memory exhaustion.
     install_requires=[
         'autopep8>=2.3.2',
-        'authlib>=1.9.11',
+        'authlib>=1.10.0',
         'flask>=3.1.3',
-        'httpx2>=2.18.1',
+        'httpx2>=2.18.2',
         'multiprocess>=0.70.19',
         'psutil>=7.2.2',
         'websockets>=17.4'
