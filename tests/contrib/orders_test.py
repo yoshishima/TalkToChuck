@@ -63,6 +63,23 @@ class GeneratedNumericPriceTest(unittest.TestCase):
 
 class ConstructRepeatOrderTest(unittest.TestCase):
 
+    def test_oco_parent_settings_survive_codegen_at_any_depth(self):
+        order = {
+            'orderStrategyType': 'OCO',
+            'duration': 'GOOD_TILL_CANCEL',
+            'cancelTime': '2027-01-15T14:30:00Z',
+            'destinationLinkName': 'Venue',
+            'childOrderStrategies': [
+                {'orderStrategyType': 'SINGLE', 'orderType': 'LIMIT', 'price': 15},
+                {'orderStrategyType': 'SINGLE', 'orderType': 'STOP', 'stopPrice': 9},
+            ],
+        }
+        bracket = {'orderStrategyType': 'TRIGGER', 'orderType': 'MARKET',
+                   'childOrderStrategies': [order]}
+        for history in (order, bracket):
+            with self.subTest(strategy=history['orderStrategyType']):
+                self.assertBuilder(history, construct_repeat_order(history))
+
     def test_generated_symbols_round_trip_as_data(self):
         symbols = ['A"B', "A'B", 'A\\nB', 'A\nB',
                    'A\"); injected = True; #', '\u00e9']

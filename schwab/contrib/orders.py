@@ -236,7 +236,8 @@ class FirstTriggersSecondAST:
 
 
 class OneCancelsOtherAST:
-    def __init__(self, one, other):
+    def __init__(self, parent, one, other):
+        self.parent = parent
         self.one = one
         self.other = other
 
@@ -248,6 +249,7 @@ class OneCancelsOtherAST:
         lines[-1] += ','
         self.other.render(imports, lines, paren_depth + 2)
         lines.append(')')
+        self.parent.render_fields(imports, lines, paren_depth)
 
 
 class FieldAST:
@@ -296,9 +298,11 @@ class OptionOrderLegAST:
 
 
 class GenericBuilderAST:
-    def __init__(self, builder):
+    def __init__(self, builder, *, include_strategy=True):
         self.top_level_fields = []
         for name, setter, enum_type in sorted(_FIELDS_AND_SETTERS):
+            if name == 'orderStrategyType' and not include_strategy:
+                continue
             value = getattr(builder, '_'+name)
             if value is not None:
                 numeric_price = name in builder._numeric_prices
@@ -325,6 +329,9 @@ class GenericBuilderAST:
         imports['schwab.orders.generic'].add('OrderBuilder')
 
         lines.append('OrderBuilder()')
+        self.render_fields(imports, lines, paren_depth)
+
+    def render_fields(self, imports, lines, paren_depth):
         if self.top_level_fields:
             lines[-1] += ' \\'
 
@@ -343,6 +350,7 @@ def construct_order_ast(builder):
         builder._orderStrategyType, builder._childOrderStrategies)
     if builder._orderStrategyType == 'OCO':
         return OneCancelsOtherAST(
+                GenericBuilderAST(builder, include_strategy=False),
                 construct_order_ast(builder._childOrderStrategies[0]),
                 construct_order_ast(builder._childOrderStrategies[1]))
     elif builder._orderStrategyType == 'TRIGGER':
