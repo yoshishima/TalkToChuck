@@ -3,6 +3,23 @@
 Notable changes to this fork are summarized below. For the complete history,
 see the repository's commits and tags.
 
+## 1.7.13 — 2026-12-23
+
+- Snapshot order dictionaries before async requests and reject composite
+  entries that would lose their order relationships.
+- Preserve OCO settings and Decimal quantities in generated orders. Limit
+  Decimal price expansion and reject malformed legs or debit and credit
+  spreads missing both a price and a price link.
+- Keep token writes at their original path, validate refreshed credentials,
+  support single-argument token writers and finish pending writes on shutdown.
+- Retain acknowledged subscription changes across disconnects, validate
+  stream replies and enforce buffer limits even when a consumer is waiting.
+- Keep other services responsive when handlers reach capacity, release all
+  slots for shared futures and distinguish separate callable instances.
+- Redact account hashes, handle JSON limits during diagnostic logging and
+  guard the quick-start login against repeated execution in child processes.
+- Raise the minimum versions of Authlib to 1.10.0 and HTTPX2 to 2.18.2.
+
 ## 1.7.12 — 2026-12-11
 
 - Snapshot queued orders, support withdrawal before transmission and preserve
