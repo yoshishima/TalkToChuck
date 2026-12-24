@@ -96,6 +96,10 @@ celerybeat-schedule
 # SageMath parsed files
 *.sage.py
 
+# Local Schwab credentials and temporary token writes
+token.json
+.schwab-token-*
+
 # Environments
 .env
 .venv

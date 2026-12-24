@@ -59,22 +59,26 @@ import os
 
 from schwab import auth
 
-client = auth.easy_client(
-    api_key=os.environ['SCHWAB_API_KEY'],
-    app_secret=os.environ['SCHWAB_APP_SECRET'],
-    callback_url='https://127.0.0.1:8182',
-    token_path='token.json',
-)
-
-response = client.get_price_history_every_day('AAPL')
-response.raise_for_status()
-print(json.dumps(response.json(), indent=2))
+if __name__ == '__main__':
+    with auth.easy_client(
+        api_key=os.environ['SCHWAB_API_KEY'],
+        app_secret=os.environ['SCHWAB_APP_SECRET'],
+        callback_url='https://127.0.0.1:8182',
+        token_path='token.json',
+    ) as client:
+        response = client.get_price_history_every_day('AAPL')
+        response.raise_for_status()
+        print(json.dumps(response.json(), indent=2))
 ```
 
-On first use, follow the login prompts to create a token. Later runs can reuse
-the token file, and the client updates it when tokens are refreshed. Keep your
-app secret and token file private; do not commit them to version control. See
-the [authentication guide](docs/auth.rst) for other login options.
+Keep the `__main__` guard so the browser login's child process can import
+the script without starting a second login. On first use, follow the prompts
+to create a token. Later runs reuse the file and update it on refresh.
+
+Keep your app secret and token file private. This repository ignores
+`token.json`. If you use another filename or repository, check that Git
+ignores the file before committing. See the [authentication guide](docs/auth.rst)
+for other login options.
 
 ## API notes
 

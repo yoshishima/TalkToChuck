@@ -1133,6 +1133,22 @@ class PackagingConsistencyTest(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, 'README.md'), encoding='utf-8') as f:
             self.assertIn('v' + schwab.__version__, f.read())
 
+    def test_quick_start_logs_in_only_in_main_process(self):
+        with open(os.path.join(REPO_ROOT, 'README.md'), encoding='utf-8') as f:
+            quick_start = f.read().split('## Quick start', 1)[1]
+        example = quick_start.split('```python', 1)[1].split('```', 1)[0]
+        with patch.object(auth, 'easy_client') as login, patch.dict(
+                os.environ, SCHWAB_API_KEY='synthetic', SCHWAB_APP_SECRET='synthetic'):
+            exec(example, {'__name__': '__mp_main__'})
+            login.assert_not_called()
+            client = login.return_value.__enter__.return_value
+            client.get_price_history_every_day.return_value.json.return_value = {}
+            with redirect_stdout(io.StringIO()):
+                exec(example, {'__name__': '__main__'})
+            login.assert_called_once()
+            client.get_price_history_every_day.assert_called_once_with('AAPL')
+            login.return_value.__exit__.assert_called_once()
+
     def test_unused_runtime_dependencies_stay_removed(self):
         names = set(self.floors(self.install_requires()))
         self.assertFalse({'certifi', 'urllib3'} & names)
