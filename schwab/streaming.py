@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from enum import Enum
+from types import BuiltinMethodType, MethodType, MethodWrapperType
 
 import asyncio
 import copy
@@ -1570,9 +1571,23 @@ class StreamClient(EnumEnforcer):
     ##########################################################################
     # LOGIN
 
+    @staticmethod
+    def _same_callback(first, second):
+        if first is second:
+            return True
+        if type(first) is not type(second):
+            return False
+        # Repeated attribute access creates new bound method objects.
+        # Avoid invoking arbitrary callable instances' value comparisons.
+        if type(first) is MethodType:
+            return (first.__self__ is second.__self__
+                    and first.__func__ is second.__func__)
+        if type(first) in (BuiltinMethodType, MethodWrapperType):
+            return first.__self__ is second.__self__ and first == second
+        return False
+
     def _add_handler(self, service, handler):
-        # Equality also recognizes repeated access to the same bound method.
-        if not any(existing._func == handler._func
+        if not any(self._same_callback(existing._func, handler._func)
                    for existing in self._handlers[service]):
             self._handlers[service].append(handler)
 

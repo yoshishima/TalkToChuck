@@ -271,7 +271,8 @@ can finish in any order unless their service uses sequential dispatch.
 
 Handler registrations survive ``logout()`` and ``login()``. Adding the same
 callable to the same service again has no effect, including repeated access to
-a bound method. Newly created lambdas or callable instances are distinct handlers.
+a bound method. Separate callable instances are distinct handlers, even when
+they compare equal.
 Use ``clear_handlers()`` to remove all registrations, or
 ``clear_handlers('ACCT_ACTIVITY')`` to clear one wire service. Clearing affects
 future dispatch snapshots; it does not cancel running handlers or change a

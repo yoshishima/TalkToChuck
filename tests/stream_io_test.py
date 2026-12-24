@@ -3,6 +3,7 @@ import json
 import logging
 import threading
 import unittest
+from dataclasses import dataclass
 from unittest.mock import AsyncMock, Mock, patch
 
 from websockets.exceptions import ConnectionClosedError
@@ -397,6 +398,32 @@ class StreamIOTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(client.pending_handler_counts())
         finally:
             blocked.set()
+
+    async def test_handler_registration_uses_callable_identity(self):
+        client, socket = self.stream()
+        calls = []
+
+        @dataclass
+        class Receiver:
+            def __call__(self, message):
+                calls.append(id(self))
+
+            def handle(self, message):
+                calls.append(id(self))
+
+        first, second = Receiver(), Receiver()
+        self.assertEqual(first, second)
+        builtin_calls = []
+        for _ in range(2):
+            client.add_level_one_equity_handler(first)
+            client.add_level_one_equity_handler(second)
+            client.add_level_one_equity_handler(first.handle)
+            client.add_level_one_equity_handler(second.handle)
+            client.add_level_one_equity_handler(builtin_calls.append)
+        socket.incoming.put_nowait(json.dumps(frame(1)))
+        await client.handle_message()
+        self.assertEqual(calls, [id(first), id(second)] * 2)
+        self.assertEqual(len(builtin_calls), 1)
 
     async def test_shared_future_releases_every_service_slot(self):
         for cancel in (False, True):
