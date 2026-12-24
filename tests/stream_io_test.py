@@ -9,7 +9,8 @@ from websockets.exceptions import ConnectionClosedError
 
 from schwab.client import Client
 from schwab.streaming import (
-    StreamBufferOverflowError, StreamClient, StreamClosedError)
+    StreamBufferOverflowError, StreamClient, StreamClosedError,
+    UnexpectedResponseCode)
 from .utils import MockResponse, account_preferences
 
 
@@ -69,6 +70,51 @@ class StreamIOTest(unittest.IsolatedAsyncioTestCase):
         socket = client._socket = Socket()
         self.addAsyncCleanup(client._close_connection)
         return client, socket
+
+    async def test_replies_before_close_preserve_subscription_state(self):
+        for operation, expected in (('add', 'A,B,C'), ('remove', 'A'),
+                                    ('rejected', 'A,B'), ('logout', 'A,B')):
+            with self.subTest(operation=operation):
+                client, socket = self.stream()
+                await client.level_one_equity_subs(['A', 'B'])
+
+                async def reply_and_close(raw):
+                    request = json.loads(raw)['requests'][0]
+                    request['content'] = {'code': 0}
+                    if operation == 'rejected':
+                        request['content'] = {'code': 9, 'msg': 'denied'}
+                    socket.incoming.put_nowait(json.dumps({'response': [request]}))
+                    socket.incoming.put_nowait(None)
+
+                socket.send = reply_and_close
+                # With a consumer waiting, the reader sees both frames before
+                # the command resumes to process its acknowledgement.
+                consumer = asyncio.create_task(client.handle_message())
+                await asyncio.sleep(0)
+                if operation == 'add':
+                    await client.level_one_equity_add('C')
+                elif operation == 'remove':
+                    await client.level_one_equity_unsubs('B')
+                elif operation == 'rejected':
+                    with self.assertRaises(UnexpectedResponseCode):
+                        await client.level_one_equity_unsubs('B')
+                else:
+                    await client.logout()
+                with self.assertRaises(StreamClosedError):
+                    await asyncio.wait_for(consumer, 1)
+                await asyncio.wait_for(socket.closed.wait(), 1)
+
+                client._client.get_user_preferences.return_value = MockResponse(
+                    account_preferences(), 200)
+                client._client.token_metadata.token = {'access_token': 'synthetic'}
+                replacement = Socket()
+                with patch('schwab.streaming.ws_client.connect',
+                           new=AsyncMock(return_value=replacement)):
+                    await client.login()
+                with patch.object(replacement, 'send', wraps=replacement.send) as send:
+                    await client.resubscribe()
+                request = json.loads(send.await_args.args[0])['requests'][0]
+                self.assertEqual(request['parameters']['keys'], expected)
 
     async def test_handler_logout_on_disconnect_or_overflow_leaves_no_cycle(self):
         for disconnect in (True, False):

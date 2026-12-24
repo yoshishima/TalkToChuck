@@ -161,7 +161,8 @@ These functions send a request to disable the symbols of a streaming data for a
 particular data stream. When unsubscribing to services with symbols, symbols which
 were not explicitly unsubscribed remain subscribed.
 
-The client tracks successfully acknowledged subscriptions and removals. After
+The client tracks successfully acknowledged subscriptions and removals,
+including replies received immediately before the connection closes. After
 an unexpected disconnect, call ``login()`` and then ``resubscribe()`` to replay
 that state. This does not reconnect automatically or recover data missed while
 disconnected. A timeout or cancellation can leave server state uncertain even

@@ -985,14 +985,18 @@ class StreamClient(EnumEnforcer):
                     results = [await next(iter(waiters.values()))]
                 else:
                     results = await asyncio.gather(*waiters.values())
-                if generation != self._connection_generation:
-                    self._raise_overflow()
-                    raise StreamClosedError('Stream connection replaced')
                 if deadline is not None and loop.time() >= deadline:
                     raise TimeoutError()
                 for req, result in zip(requests, results):
                     self._validate_response(result, int(req['requestid']),
                                             req['service'], req['command'])
+                # The reader may have received a close immediately after the
+                # replies. Unanswered waiters fail during close, but completed
+                # commands must still update the subscription registry. Only
+                # login requires the acknowledged socket to remain open.
+                if login and generation != self._connection_generation:
+                    self._raise_overflow()
+                    raise StreamClosedError('Stream connection replaced')
                 return results
         except (TimeoutError, asyncio.CancelledError) as exc:
             if stage == 'socket send' and generation == self._connection_generation:
