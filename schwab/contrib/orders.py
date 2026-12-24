@@ -92,15 +92,21 @@ def construct_repeat_order(historical_order):
 
 
 def _construct_repeat_order(historical_order, path):
+    if not isinstance(historical_order, dict):
+        raise UnrepeatableOrderError(f'{path} must be a dictionary')
     if 'orderStrategyType' not in historical_order:
-        raise ValueError('historical order is missing orderStrategyType')
+        raise UnrepeatableOrderError(f'{path} is missing orderStrategyType')
+    if not isinstance(historical_order['orderStrategyType'], str):
+        raise UnrepeatableOrderError(f'{path}.orderStrategyType must be a string')
     children = _validate_children(
         historical_order['orderStrategyType'],
         historical_order.get('childOrderStrategies'))
     order_type = historical_order.get('orderType')
-    for field, types in (('price', ('LIMIT', 'STOP_LIMIT')),
+    for field, types in (('price', ('LIMIT', 'STOP_LIMIT', 'NET_DEBIT', 'NET_CREDIT')),
                          ('stopPrice', ('STOP', 'STOP_LIMIT'))):
-        if order_type not in types or historical_order.get(field) not in (None, ''):
+        value = historical_order.get(field)
+        missing = value is None or (isinstance(value, str) and not value.strip())
+        if order_type not in types or not missing:
             continue
         linked = (historical_order.get(field + 'LinkBasis') not in (None, 'MANUAL')
                   and historical_order.get(field + 'LinkType') is not None)
@@ -113,14 +119,15 @@ def _construct_repeat_order(historical_order, path):
 
     # Composite orders
     for index, child in enumerate(children):
-        if not isinstance(child, dict):
-            raise UnrepeatableOrderError('child orders must be dictionaries')
         builder.add_child_order_strategy(_construct_repeat_order(
             child, f'{path}.childOrderStrategies[{index}]'))
 
     # Order legs
-    if 'orderLegCollection' in historical_order:
-        for leg in historical_order['orderLegCollection']:
+    legs = historical_order.get('orderLegCollection', [])
+    if not isinstance(legs, list):
+        raise UnrepeatableOrderError(f'{path}.orderLegCollection must be a list')
+    for index, leg in enumerate(legs):
+        try:
             _validate_leg(leg)
             if leg['orderLegType'] == 'EQUITY':
                 builder.add_equity_leg(
@@ -135,6 +142,9 @@ def _construct_repeat_order(historical_order, path):
             else:
                 raise UnrepeatableOrderError(
                         'unknown orderLegType {}'.format(leg['orderLegType']))
+        except ValueError as exc:
+            raise UnrepeatableOrderError(
+                f'{path}.orderLegCollection[{index}]: {exc}') from exc
 
     return builder
 
@@ -150,6 +160,16 @@ def _validate_leg(leg):
     '''Refuse legs whose meaning a rebuilt leg would not preserve.'''
     if not isinstance(leg, dict):
         raise UnrepeatableOrderError('order legs must be dictionaries')
+    for field in ('orderLegType', 'instruction', 'instrument', 'quantity'):
+        if field not in leg:
+            raise UnrepeatableOrderError(f'missing {field}')
+    instrument = leg['instrument']
+    if not isinstance(instrument, dict):
+        raise UnrepeatableOrderError('instrument must be a dictionary')
+    if 'symbol' not in instrument:
+        raise UnrepeatableOrderError('missing instrument.symbol')
+    if instrument.get('assetType', leg['orderLegType']) != leg['orderLegType']:
+        raise UnrepeatableOrderError('instrument.assetType disagrees with orderLegType')
     # Rebuilt legs always express quantity in shares or contracts. A dollar
     # or all-shares quantity would silently become a share count.
     quantity_type = leg.get('quantityType')

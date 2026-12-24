@@ -222,6 +222,9 @@ The script refuses, with an explanation, orders it cannot reproduce exactly:
 for example legs whose ``quantityType`` is not ``SHARES`` (a dollar amount or
 "all shares" would otherwise become a share count), legs with other fields the
 builder does not model, and unsupported instructions or leg types.
+For ``NET_DEBIT`` and ``NET_CREDIT`` spreads, the history must provide a net
+price or an explicit price link. Malformed legs are reported with their
+position in the order, including any enclosing child orders.
 :func:`~schwab.contrib.orders.construct_repeat_order` raises
 ``UnrepeatableOrderError`` in the same cases.
 
