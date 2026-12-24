@@ -1,10 +1,49 @@
+import asyncio
 import unittest
 import threading
 
 from schwab.auth import TokenMetadata, client_from_received_url
+from .order_io_test import make_client, token_response
 
 
 class TokenWriterTest(unittest.IsolatedAsyncioTestCase):
+    async def test_single_argument_writers_handle_authlib_refresh(self):
+        writes = []
+
+        async def save(payload):
+            writes.append(payload)
+
+        for asynchronous, writer, offload in (
+                (False, writes.append, False), (True, save, False),
+                (True, writes.append, False), (True, writes.append, True)):
+            with self.subTest(asynchronous=asynchronous, writer=writer, offload=offload):
+                writes.clear()
+                client = make_client(lambda request: token_response(),
+                                     asynchronous=asynchronous, writer=writer,
+                                     offload_sync_token_writer=offload)
+                if asynchronous:
+                    async with client:
+                        await client.get_accounts()
+                else:
+                    with client:
+                        await asyncio.to_thread(client.get_accounts)
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(writes[0]['creation_timestamp'], 1)
+                self.assertEqual(writes[0]['token']['refresh_token'], 'renewed')
+
+    async def test_compatible_writer_receives_keyword_and_is_never_retried(self):
+        calls = []
+
+        def writer(payload, *, refresh_token=None):
+            calls.append(refresh_token)
+            raise TypeError('storage failed')
+
+        async with make_client(lambda request: token_response(),
+                               asynchronous=True, writer=writer) as client:
+            with self.assertRaisesRegex(TypeError, 'storage failed'):
+                await client.get_accounts()
+        self.assertEqual(calls, ['refresh'])
+
     async def test_opt_in_offloads_writer(self):
         threads = []
         metadata = TokenMetadata('old', 123, lambda token: threads.append(

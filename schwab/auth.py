@@ -189,6 +189,25 @@ class TokenMetadata:
         created.'''
         return int(time.time()) - self.creation_timestamp
 
+    def _persist_token(self, token, *args, **kwargs):
+        writer = self.unwrapped_token_write_func
+        payload = self.wrap_token_in_metadata(token)
+        if kwargs:
+            # Authlib adds refresh_token or access_token on updates. Support
+            # payload-only callbacks without retrying a writer that raised
+            # TypeError after it had already performed a storage operation.
+            try:
+                signature = inspect.signature(writer)
+            except (TypeError, ValueError):
+                pass  # Preserve forwarding for callables without a signature.
+            else:
+                try:
+                    signature.bind(payload, *args, **kwargs)
+                except TypeError:
+                    signature.bind(payload, *args)
+                    kwargs = {}
+        return writer(payload, *args, **kwargs)
+
     def wrapped_token_write_func(self):
         '''
         Returns a version of the unwrapped write function which wraps the token 
@@ -202,8 +221,7 @@ class TokenMetadata:
             # even if persistence fails, while still surfacing the write error.
             self.token = token
             register_redactions(token)
-            result = self.unwrapped_token_write_func(
-                self.wrap_token_in_metadata(token), *args, **kwargs)
+            result = self._persist_token(token, *args, **kwargs)
             if inspect.isawaitable(result):
                 close = getattr(result, 'close', None)
                 if close is not None:
@@ -222,13 +240,12 @@ class TokenMetadata:
                 self.token = token
                 register_redactions(token)
                 writer = self.unwrapped_token_write_func
-                payload = self.wrap_token_in_metadata(token)
                 if (getattr(writer, '_schwab_file_writer', False) is True
                         or self.offload_sync_token_writer):
                     result = await asyncio_module.to_thread(
-                        writer, payload, *args, **kwargs)
+                        self._persist_token, token, *args, **kwargs)
                 else:
-                    result = writer(payload, *args, **kwargs)
+                    result = self._persist_token(token, *args, **kwargs)
                 if inspect.isawaitable(result):
                     async with asyncio_module.timeout(self.token_writer_timeout):
                         await result
@@ -635,10 +652,8 @@ def client_from_login_flow(api_key, app_secret, callback_url, token_path,
                           the client methods. Only do it if you know you really
                           need it. For most users, it is advised to use enums
                           to avoid errors.
-    :param token_write_func: Function that writes the token on update. Will be
-                             called whenever the token is updated, such as when
-                             it is refreshed. See the above-mentioned example 
-                             for what parameters this method takes. Login
+    :param token_write_func: Synchronous function accepting the token object,
+                             including metadata, on login and refresh. Login
                              requires a synchronous writer even when the
                              resulting client is asynchronous.
     :param callback_timeout: How long to wait for a callback from the server 
@@ -954,20 +969,17 @@ def client_from_access_functions(
     store. Use a single owner for each token or provide external coordination
     for the entire refresh and persistence operation.
 
-    Note the read and write methods must take particular arguments. Please see 
-    `this example <https://github.com/alexgolec/schwab-py/tree/master/examples/
-    client_from_access_functions.py>`__ for details.
-
     :param api_key: Your Schwab application's app key.
     :param app_secret: Application secret. Provided upon :ref:`app approval 
                        <approved_pending>`.
     :param token_read_func: Function that takes no arguments and returns a token
                             object.
-    :param token_write_func: Function that writes the token on update. Will be
-                             called whenever the token is updated, such as when
-                             it is refreshed. See the above-mentioned example 
-                             for what parameters this method takes. Async
-                             writers are supported when ``asyncio=True``.
+    :param token_write_func: Function taking the updated token object, including
+                             its metadata, as one positional argument. Writers
+                             accepting Authlib's optional keyword arguments
+                             (such as ``refresh_token``) also receive those on
+                             refresh. Async writers are supported when
+                             ``asyncio=True``.
     :param asyncio: If set to ``True``, this will enable async support allowing
                     the client to be used in an async environment. Defaults to
                     ``False``
