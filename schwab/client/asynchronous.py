@@ -60,15 +60,23 @@ class AsyncClient(BaseClient):
                         pass
 
     async def stop_token_refresh(self):
-        '''Stop the worker after any in-flight refresh finishes.'''
+        '''Stop the worker and wait for in-flight token writes to finish.'''
+        from ..auth import TokenMetadata
+
+        metadata = self.token_metadata
+        if isinstance(metadata, TokenMetadata):
+            metadata._check_writer_reentry()
         task = self._refresh_task
-        if task is None:
-            return
-        self._refresh_stop.set()
-        if task is not asyncio.current_task():
-            await asyncio.shield(task)
+        if task is not None:
+            self._refresh_stop.set()
+            if task is not asyncio.current_task():
+                await asyncio.shield(task)
+        if isinstance(metadata, TokenMetadata):
+            await metadata._drain_writes()
 
     async def close_async_session(self, *, timeout=30.0):
+        '''Drain refresh and token writes before closing the session. If this
+        wait times out, the writes continue. Retry closing after they finish.'''
         async with asyncio.timeout(timeout):
             await AsyncClient.stop_token_refresh(self)
             await self.session.aclose()

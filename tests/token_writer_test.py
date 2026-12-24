@@ -7,6 +7,58 @@ from .order_io_test import make_client, token_response
 
 
 class TokenWriterTest(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_cancellation_and_close_wait_for_persistence(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        saved = []
+
+        async def writer(payload):
+            started.set()
+            await release.wait()
+            saved.append(payload['token']['refresh_token'])
+
+        client = make_client(lambda request: token_response(),
+                             asynchronous=True, writer=writer)
+        request = asyncio.create_task(client.get_accounts())
+        close = None
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            for _ in range(3):
+                request.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(request.done())
+            with self.assertRaises(TimeoutError):
+                await client.close_async_session(timeout=0.01)
+            self.assertFalse(client.session.is_closed)
+            self.assertFalse(request.done())
+            close = asyncio.create_task(client.close_async_session())
+            await asyncio.sleep(0)
+            self.assertFalse(close.done())
+            self.assertEqual(saved, [])
+        finally:
+            release.set()
+            if close is None:
+                await client.close_async_session()
+            else:
+                await close
+        with self.assertRaises(asyncio.CancelledError):
+            await request
+        self.assertEqual(saved, ['renewed'])
+        self.assertTrue(client.session.is_closed)
+
+    async def test_writer_cannot_wait_for_its_own_shutdown(self):
+        async def writer(payload):
+            with self.assertRaisesRegex(RuntimeError, 'cannot stop or close'):
+                await client.stop_token_refresh()
+            with self.assertRaisesRegex(RuntimeError, 'cannot stop or close'):
+                await asyncio.create_task(client.close_async_session())
+
+        async with make_client(lambda request: token_response(),
+                               asynchronous=True, writer=writer,
+                               token_writer_timeout=1) as client:
+            await client.get_accounts()
+            self.assertFalse(client.session.is_closed)
+
     async def test_single_argument_writers_handle_authlib_refresh(self):
         writes = []
 

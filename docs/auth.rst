@@ -441,7 +441,10 @@ Async refresh persistence
 
 For async clients, the built-in token-file writer runs in a worker thread during
 refresh. Writes are serialized within each client's token metadata manager,
-and cancellation waits for an in-progress write to finish. Write errors
+and even repeated request cancellation waits for an in-progress write to
+finish. Stopping refresh or closing the client also waits for pending writes.
+If this wait times out, the session stays open and writes continue. Retry
+``close_async_session()`` after the writes finish. Write errors
 propagate to the caller; in-memory token metadata retains the refreshed token.
 Initial token creation and loading remain synchronous.
 
@@ -460,7 +463,8 @@ only for a thread-safe writer. Give synchronous storage operations their own
 I/O deadlines. A custom coroutine writer has a 30-second timeout by default.
 Set ``token_writer_timeout`` to a positive duration in seconds or ``None`` to
 disable that deadline. An async token writer calling its own authenticated
-client raises ``RuntimeError`` because the refresh is waiting for that writer.
+client, stopping refresh or closing that client raises ``RuntimeError``
+because the refresh is waiting for that writer.
 
 The browser callback probe ignores environment proxies for the literal
 loopback address. The callback timeout starts after the browser launch

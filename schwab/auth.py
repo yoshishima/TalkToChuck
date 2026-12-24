@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import weakref
 from typing import Any, Callable
 
 from schwab.client import AsyncClient, Client
@@ -148,6 +149,8 @@ class TokenMetadata:
         self.unwrapped_token_write_func = unwrapped_token_write_func
         self.offload_sync_token_writer = False
         self.token_writer_timeout = 30.0
+        self._pending_writes = set()
+        self._writer_context = contextvars.ContextVar('schwab_writer', default=None)
 
         # The current token. Updated whenever the wrapped token update function 
         # is called.
@@ -237,6 +240,9 @@ class TokenMetadata:
 
         async def write(token, *args, **kwargs):
             async with lock:
+                # Child tasks inherit this context, including helpers that try
+                # to stop the refresh that is waiting for their own writer.
+                self._writer_context.set(weakref.ref(asyncio_module.current_task()))
                 self.token = token
                 register_redactions(token)
                 writer = self.unwrapped_token_write_func
@@ -254,13 +260,31 @@ class TokenMetadata:
             # A canceled refresh must not leave an older file write racing a
             # later refresh. Finish persistence before releasing its lock.
             task = asyncio_module.create_task(write(token, *args, **kwargs))
-            try:
-                await asyncio_module.shield(task)
-            except asyncio_module.CancelledError:
-                await asyncio_module.shield(task)
-                raise
+            self._pending_writes.add(task)
+            task.add_done_callback(self._pending_writes.discard)
+            cancelled = None
+            while not task.done():
+                try:
+                    await asyncio_module.shield(task)
+                except asyncio_module.CancelledError as exc:
+                    # A timeout and shutdown may each cancel the same request.
+                    cancelled = exc
+            task.result()  # Surface storage failures even during cancellation.
+            if cancelled is not None:
+                raise cancelled
 
         return update_token
+
+    def _check_writer_reentry(self):
+        writer_ref = self._writer_context.get()
+        writer = writer_ref() if writer_ref is not None else None
+        if writer is not None and not writer.done():
+            raise RuntimeError('Token writers cannot stop or close their own client')
+
+    async def _drain_writes(self):
+        while self._pending_writes:
+            # A close timeout must leave the writes running for a later retry.
+            await asyncio_module.wait(self._pending_writes)
 
     def wrap_token_in_metadata(self, token):
         return {
