@@ -404,6 +404,10 @@ instead of creating your own order specs.
 
 .. automethod:: schwab.client.Client.preview_order
 
+``AsyncClient`` takes a snapshot of the order when you call ``place_order``,
+``replace_order``, or ``preview_order``. Later edits to a dictionary or builder
+do not affect that request, even if you have yet to await it.
+
 Preview dictionaries use Schwab's ``PreviewOrder`` shape, including an
 ``orderStrategy`` object. A simple :class:`~schwab.orders.generic.OrderBuilder`
 is converted to that shape, including its legs. If it contains fields that

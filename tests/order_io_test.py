@@ -36,6 +36,41 @@ def token_response():
         'expires_in': 1800, 'token_type': 'Bearer'})
 
 
+class AsyncOrderSnapshotTest(unittest.IsolatedAsyncioTestCase):
+    async def test_dictionary_is_copied_before_scheduling_and_token_refresh(self):
+        for method in ('place_order', 'replace_order', 'preview_order'):
+            with self.subTest(method=method):
+                refreshing, release = asyncio.Event(), asyncio.Event()
+                sent = []
+
+                async def handle(request):
+                    if str(request.url) == auth.TOKEN_ENDPOINT:
+                        refreshing.set()
+                        await release.wait()
+                        return token_response()
+                    sent.append(json.loads(request.content))
+                    return httpx2.Response(201)
+
+                async with make_client(handle, asynchronous=True) as client:
+                    leg = {'quantity': 1}
+                    if method == 'preview_order':
+                        order = {'orderStrategy': {'orderLegs': [leg]}}
+                    else:
+                        order = {'orderLegCollection': [leg]}
+                    expected = json.loads(json.dumps(order))
+                    args = ('acct', 7, order) if method == 'replace_order' else ('acct', order)
+                    operation = getattr(client, method)(*args)
+                    leg['quantity'] = 2
+                    task = asyncio.create_task(operation)
+                    try:
+                        await asyncio.wait_for(refreshing.wait(), 2)
+                        leg['quantity'] = 9
+                    finally:
+                        release.set()
+                        await task
+                    self.assertEqual(sent, [expected])
+
+
 class OrderWorkerTest(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_when_worker_pool_is_full(self):
         client = Client('key', Mock())

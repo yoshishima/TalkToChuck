@@ -3,6 +3,7 @@ completely unopinionated, and provides an easy-to-use wrapper around the Schwab
 HTTP API.'''
 
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 
@@ -36,6 +37,14 @@ def _path_segment(value, *, identifier=False):
             (identifier and not re.fullmatch(r'[A-Za-z0-9_-]+', value))):
         raise ValueError('invalid URL path component: {!r}'.format(value))
     return quote(value, safe='')
+
+
+def _order_payload(order_spec, *, preview=False):
+    # Build or snapshot now, before the async client returns a coroutine.
+    # Authlib may wait for token refresh before serializing the request.
+    if isinstance(order_spec, OrderBuilder):
+        return _preview_order_from_builder(order_spec) if preview else order_spec.build()
+    return deepcopy(order_spec)
 
 
 def _preview_order_from_builder(order_spec):
@@ -640,25 +649,19 @@ class BaseClient(EnumEnforcer, ABC):
         method typically do not contain ``json()`` data, and attempting to
         extract it will likely result in an exception. A timeout after sending
         leaves order state unknown; check recent orders before submitting again.'''
-        if isinstance(order_spec, OrderBuilder):
-            order_spec = order_spec.build()
-
         path = '/trader/v1/accounts/{}/orders'.format(
                 _path_segment(account_hash, identifier=True))
-        return self._post_request(path, order_spec)
+        return self._post_request(path, _order_payload(order_spec))
 
     def replace_order(self, account_hash, order_id, order_spec):
         '''Replace an existing order for an account. The existing order will be
         replaced by the new order. Once replaced, the old order will be canceled
         and a new order will be created. A timeout after sending leaves the
         outcome unknown; check both orders before taking further action.'''
-        if isinstance(order_spec, OrderBuilder):
-            order_spec = order_spec.build()
-
         path = '/trader/v1/accounts/{}/orders/{}'.format(
                 _path_segment(account_hash, identifier=True),
                 _path_segment(order_id, identifier=True))
-        return self._put_request(path, order_spec)
+        return self._put_request(path, _order_payload(order_spec))
 
     def preview_order(self, account_hash, order_spec):
         '''Preview an order without submitting it.
@@ -668,12 +671,9 @@ class BaseClient(EnumEnforcer, ABC):
         supported simple-order fields. Builder fields without a corresponding
         preview field raise ``ValueError`` rather than being silently omitted.
         '''
-        if isinstance(order_spec, OrderBuilder):
-            order_spec = _preview_order_from_builder(order_spec)
-
         path = '/trader/v1/accounts/{}/previewOrder'.format(
                 _path_segment(account_hash, identifier=True))
-        return self._post_request(path, order_spec)
+        return self._post_request(path, _order_payload(order_spec, preview=True))
 
 
     ##########################################################################
