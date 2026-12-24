@@ -710,7 +710,9 @@ Malformed messages and buffer limits
 ++++++++++++++++++++++++++++++++++++
 
 Invalid JSON and invalid top-level stream envelopes are delivered as
-``UnparsableMessage`` by ``handle_message()`` in message order. The exception's
+``UnparsableMessage`` by ``handle_message()`` in message order. Response IDs
+must be nonnegative integers or strings of ASCII digits. Response codes must
+be integers. Boolean values are invalid in both fields. The exception's
 ``raw_msg`` attribute retains the original frame for diagnostics and may contain
 sensitive data; the exception message does not include the frame. Malformed
 messages do not fail pending subscription acknowledgements; the reader continues

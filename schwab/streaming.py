@@ -581,13 +581,21 @@ class StreamClient(EnumEnforcer):
         for response in responses:
             if not isinstance(response, dict):
                 return 'Response must be a list of objects'
-            try:
-                int(response['requestid'])
-            except (KeyError, ValueError, TypeError, OverflowError):
+            # Converting arbitrary JSON values to int would truncate
+            # fractional IDs and let booleans acknowledge requests 0 or 1.
+            request_id = response.get('requestid')
+            if (isinstance(request_id, str) and request_id.isascii()
+                    and request_id.isdecimal()):
+                try:
+                    request_id = int(request_id)
+                except ValueError:  # Exceeds Python's integer digit limit.
+                    return 'Response request ID is invalid'
+            if type(request_id) is not int or request_id < 0:
                 return 'Response request ID is missing or invalid'
             content = response.get('content')
             if ('service' not in response or 'command' not in response
-                    or not isinstance(content, dict) or 'code' not in content
+                    or not isinstance(content, dict)
+                    or type(content.get('code')) is not int
                     or (content['code'] != 0 and 'msg' not in content)):
                 return 'Response fields are missing or invalid'
         return None

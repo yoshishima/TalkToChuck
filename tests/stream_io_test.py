@@ -11,7 +11,7 @@ from websockets.exceptions import ConnectionClosedError
 from schwab.client import Client
 from schwab.streaming import (
     StreamBufferOverflowError, StreamClient, StreamClosedError,
-    UnexpectedResponseCode)
+    UnexpectedResponseCode, UnparsableMessage)
 from .utils import MockResponse, account_preferences
 
 
@@ -184,6 +184,31 @@ class StreamIOTest(unittest.IsolatedAsyncioTestCase):
                         await asyncio.wait_for(client.send_requests([
                             dict(service='A', command='SUBS', parameters={})]), 1)
             self.assertTrue(socket.closed.is_set())
+
+    async def test_malformed_acknowledgements_cannot_complete_a_request(self):
+        client, socket = self.stream(response_timeout=1)
+
+        def response(request_id, code):
+            return {'response': [{
+                'requestid': request_id, 'service': 'LEVELONE_EQUITIES',
+                'command': 'SUBS', 'content': {'code': code, 'msg': 'test'}}]}
+
+        bad = [response(value, 0) for value in
+               (False, True, 0.9, 0.0, -1, '+0', ' 0', '0_0', '\u0660')]
+        bad.extend(response('0', code) for code in (False, True, 0.0, '0', None))
+        # A real rejection following the malformed successes must win.
+        async def send(raw):
+            for reply in bad + [response(0, 9)]:
+                socket.incoming.put_nowait(json.dumps(reply))
+
+        socket.send = send
+        with self.assertRaises(UnexpectedResponseCode):
+            await client.level_one_equity_subs('X')
+        self.assertFalse(client._subscriptions)
+        for invalid in bad:
+            with self.assertRaises(UnparsableMessage) as raised:
+                await asyncio.wait_for(client.handle_message(), 1)
+            self.assertEqual(json.loads(raised.exception.raw_msg), invalid)
 
     async def test_mixed_frame_overflow_fails_all_replies(self):
         for op in ('login', 'single', 'batch'):
