@@ -34,15 +34,17 @@ def get_logger():
     return get_redacted_logger(__name__)
 
 
-def __make_update_token_func(token_path):
+def __make_update_token_func(token_path, *, check_writable=False):
+    # Bind the destination before login or a later refresh can change working
+    # directories. Replace the target of an existing symlink, not the link.
+    resolved_token_path = os.path.realpath(token_path)
+    token_dir = os.path.dirname(resolved_token_path)
+    if check_writable:
+        _check_token_path_writable(resolved_token_path)
+
     def update_token(t, *args, **kwargs):
         get_logger().info('Updating token to file %s', token_path)
 
-        # Resolve the final path before the atomic replacement. Replacing the
-        # path passed by the caller directly would replace a symlink itself and
-        # leave its target holding a stale token.
-        resolved_token_path = os.path.realpath(os.path.abspath(token_path))
-        token_dir = os.path.dirname(resolved_token_path)
         fd, temporary_path = tempfile.mkstemp(
                 dir=token_dir, prefix='.schwab-token-', text=True)
         try:
@@ -656,7 +658,7 @@ def client_from_login_flow(api_key, app_secret, callback_url, token_path,
     callback_path = _get_callback_path(parsed.path)
 
     if token_write_func is None:
-        _check_token_path_writable(token_path)
+        token_write_func = __make_update_token_func(token_path, check_writable=True)
 
     # Create the authorization state first so the callback server can ignore
     # requests that do not carry it.
@@ -780,10 +782,6 @@ def client_from_login_flow(api_key, app_secret, callback_url, token_path,
                     'can set a longer timeout by passing a value of ' +
                     'callback_timeout to client_from_login_flow.')
 
-        token_write_func = (
-            __make_update_token_func(token_path) if token_write_func is None
-            else token_write_func)
-
         return client_from_received_url(
                 api_key, app_secret, auth_context, received_url, 
                 token_write_func, asyncio, enforce_enums)
@@ -820,6 +818,7 @@ def client_from_token_file(token_path: str | os.PathLike[str], api_key: str,
                           to avoid errors.
     '''
 
+    token_path = os.path.realpath(token_path)
     load = __token_loader(token_path)
 
     return client_from_access_functions(
@@ -863,7 +862,7 @@ def client_from_manual_flow(api_key, app_secret, callback_url, token_path,
                        'and token path \'%s\'', callback_url, token_path)
 
     if token_write_func is None:
-        _check_token_path_writable(token_path)
+        token_write_func = __make_update_token_func(token_path, check_writable=True)
 
     auth_context = get_auth_context(api_key, callback_url)
 
@@ -899,10 +898,6 @@ def client_from_manual_flow(api_key, app_secret, callback_url, token_path,
                'to stop seeing this message.').format(callback_url))
 
     received_url = input('Redirect URL> ').strip()
-
-    token_write_func = (
-        __make_update_token_func(token_path) if token_write_func is None
-        else token_write_func)
 
     return client_from_received_url(
             api_key, app_secret, auth_context, received_url, token_write_func, 
@@ -1122,6 +1117,7 @@ def easy_client(api_key, app_secret, callback_url, token_path, asyncio=False,
 
     c = None
 
+    token_path = os.path.realpath(token_path)
     if os.path.isfile(token_path):
         c = client_from_token_file(token_path, api_key, app_secret,
                                    asyncio=asyncio,

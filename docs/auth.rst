@@ -91,6 +91,10 @@ the login flow again.
 
 .. autofunction:: schwab.auth.client_from_token_file
 
+Relative token paths are resolved when the login flow or client starts.
+Changing the working directory later leaves the destination for token writes
+unchanged. If the path is a symlink, updates go to its original target.
+
 The following is a convenient wrapper around token creation and fetching, 
 calling each when appropriate:
 
