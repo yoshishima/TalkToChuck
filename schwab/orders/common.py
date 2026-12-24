@@ -383,7 +383,16 @@ def first_triggers_second(first_order, second_order):
 
     Returns a deep copy of ``first_order`` with ``second_order`` attached.
     The original first order is unchanged; the second order is held by reference.
+
+    The first order must have no children and its strategy must be unset,
+    SINGLE or TRIGGER. Place an OCO pair in the second argument for a
+    bracket order. An incompatible first order raises ``ValueError``.
     '''
+    allowed = (None, OrderStrategyType.SINGLE.value, OrderStrategyType.TRIGGER.value)
+    if first_order._childOrderStrategies or first_order._orderStrategyType not in allowed:
+        raise ValueError(
+            'first_order must be a single entry without children. '
+            'Pass an OCO pair as second_order for a bracket order')
     return (deepcopy(first_order)
             .set_order_strategy_type(OrderStrategyType.TRIGGER)
             .add_child_order_strategy(second_order))

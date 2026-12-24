@@ -68,16 +68,32 @@ class MultiOrderTest(unittest.TestCase):
         self.assertEqual([{'price': '11.00'}], second.build()['childOrderStrategies'])
 
     def test_trigger_copies_nested_first_order_state(self):
-        child = OrderBuilder().set_price('10.00')
         entry = (OrderBuilder()
-                 .add_equity_leg(EquityInstruction.BUY, 'AAPL', 1)
-                 .add_child_order_strategy(child))
+                 .add_equity_leg(EquityInstruction.BUY, 'AAPL', 1))
         trigger = first_triggers_second(entry, OrderBuilder().set_price('11.00'))
         before = trigger.build()
 
-        child.set_price('12.00')
         entry.add_equity_leg(EquityInstruction.BUY, 'MSFT', 1)
         self.assertEqual(before, trigger.build())
+
+    def test_trigger_rejects_composite_entry_without_changing_it(self):
+        first = OrderBuilder().add_equity_leg(EquityInstruction.BUY, 'AAPL', 1)
+        second = OrderBuilder().add_equity_leg(EquityInstruction.BUY, 'MSFT', 1)
+        exit_order = OrderBuilder().add_equity_leg(EquityInstruction.SELL, 'AAPL', 1)
+        for entry in (one_cancels_other(first, second),
+                      first_triggers_second(first, second),
+                      OrderBuilder().add_child_order_strategy(second),
+                      OrderBuilder().set_order_strategy_type(OrderStrategyType.OCO)):
+            with self.subTest(entry=entry.build()):
+                before = entry.build()
+                with self.assertRaisesRegex(ValueError, 'first_order'):
+                    first_triggers_second(entry, exit_order)
+                self.assertEqual(before, entry.build())
+
+        exits = one_cancels_other(second, exit_order)
+        bracket = first_triggers_second(first, exits).build()
+        self.assertEqual('TRIGGER', bracket['orderStrategyType'])
+        self.assertEqual([exits.build()], bracket['childOrderStrategies'])
 
     @no_duplicates
     def test_oco(self):
