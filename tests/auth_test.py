@@ -1291,7 +1291,7 @@ class EasyClientTest(unittest.TestCase):
                 asyncio=True, enforce_enums=False)
         self.assertIs(c, mock_client)
         client_from_manual_flow.assert_called_once_with(
-                API_KEY, APP_SECRET, CALLBACK_URL, self.token_path,
+                API_KEY, APP_SECRET, CALLBACK_URL, os.path.realpath(self.token_path),
                 asyncio=True, enforce_enums=False)
 
 
@@ -1336,7 +1336,7 @@ class EasyClientTest(unittest.TestCase):
         self.assertIs(c, mock_client)
 
         client_from_login_flow.assert_called_once_with(
-                API_KEY, APP_SECRET, CALLBACK_URL, self.token_path,
+                API_KEY, APP_SECRET, CALLBACK_URL, os.path.realpath(self.token_path),
                 asyncio='asyncio', enforce_enums='enforce_enums',
                 callback_timeout='callback_timeout', interactive='interactive',
                 requested_browser='requested_browser')
@@ -1377,8 +1377,30 @@ class EasyClientTest(unittest.TestCase):
         self.assertIs(c, mock_client)
 
         client_from_token_file.assert_called_once_with(
-                self.token_path, API_KEY, APP_SECRET,
+                os.path.realpath(self.token_path), API_KEY, APP_SECRET,
                 asyncio='asyncio', enforce_enums='enforce_enums')
+
+
+    @no_duplicates
+    @patch('schwab.auth.client_from_token_file')
+    @patch('schwab.auth.client_from_login_flow', new_callable=MockOAuthClient)
+    def test_existing_token_path_alias_is_canonicalized(
+            self, client_from_login_flow, client_from_token_file):
+        self.put_token()
+        alias = os.path.join(self.tmp_dir.name, '.', 'token.json')
+        canonical_path = os.path.realpath(self.token_path)
+        self.assertNotEqual(alias, canonical_path)
+        mock_client = MagicMock()
+        client_from_token_file.return_value = mock_client
+        mock_client.token_age.return_value = 1
+
+        c = auth.easy_client(API_KEY, APP_SECRET, CALLBACK_URL, alias)
+
+        self.assertIs(c, mock_client)
+        client_from_token_file.assert_called_once_with(
+                canonical_path, API_KEY, APP_SECRET,
+                asyncio=False, enforce_enums=True)
+        client_from_login_flow.assert_not_called()
 
 
     @no_duplicates
